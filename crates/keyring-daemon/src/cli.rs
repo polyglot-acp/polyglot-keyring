@@ -439,8 +439,10 @@ pub async fn execute_cli(cli: Cli) -> Result<(), String> {
 
 fn command_requires_daemon_lock(command: &CliCommand) -> bool {
     match command {
-        // `serve` acquires `.daemon.lock` inside `start_daemon`; `status`, `search`, and
-        // `connector list` are strictly read-only and never trigger OAuth refreshes or vault writes.
+        // `serve` acquires `.daemon.lock` inside `start_daemon`. `search` and `connector list`
+        // are read-only; `status` may initialize the KEK for an empty vault inside `.vault.lock`
+        // (failing closed if encrypted credentials already exist), but never triggers OAuth
+        // refreshes or modifies connector credentials.
         CliCommand::Serve(_) | CliCommand::Status | CliCommand::Search(_) => false,
         CliCommand::Call(_) | CliCommand::Oauth(_) => true,
         CliCommand::Connector(cmd) => !matches!(cmd.action, ConnectorAction::List),

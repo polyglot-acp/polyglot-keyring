@@ -909,3 +909,43 @@ fn serve_exits_nonzero_without_hanging_when_loopback_port_is_occupied() {
 
     drop(occupied);
 }
+
+#[tokio::test]
+async fn loopback_http_enforces_request_read_timeout() {
+    let dir = TestTempDir::new("http-timeout");
+    let provider = Arc::new(EphemeralMemoryProvider::new()) as Arc<dyn RootKeyProvider>;
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let config = KeyringConfig {
+        http_timeout: Duration::from_millis(80),
+        ..KeyringConfig::default()
+    };
+    let gw = Arc::new(KeyringGateway::new(provider, store, config).expect("gateway"));
+    let mut opts = DaemonServeOptions::for_data_dir(dir.path().to_path_buf());
+    opts.listen_loopback = Some("127.0.0.1:0".parse().expect("loopback addr"));
+
+    let daemon = start_daemon(gw, opts).await.expect("start daemon");
+    let addr = daemon.loopback_addr().expect("loopback addr");
+
+    // Send an incomplete HTTP request header and stall: listener must return 408 Request Timeout.
+    let mut stalled = TcpStream::connect(addr)
+        .await
+        .expect("connect loopback HTTP");
+    stalled
+        .write_all(b"POST /v1/control HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .expect("write partial headers");
+    stalled.flush().await.expect("flush partial headers");
+
+    let mut raw_resp = Vec::new();
+    stalled
+        .read_to_end(&mut raw_resp)
+        .await
+        .expect("read timeout response");
+    let resp_text = String::from_utf8(raw_resp).expect("utf8 response");
+    assert!(
+        resp_text.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+        "expected 408 Request Timeout on stalled request, got: {resp_text}"
+    );
+
+    daemon.shutdown().await;
+}

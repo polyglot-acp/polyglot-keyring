@@ -11,9 +11,9 @@
 //! - **Bounded NDJSON frames:** Every incoming line is strictly capped at
 //!   [`MAX_NDJSON_FRAME_BYTES`] (1 MiB) before deserialization to prevent local OOM DoS.
 //! - **Owner-only socket permissions & ownership-bound cleanup:** Unix domain sockets are
-//!   `chmod 0o600` immediately after bind; stale socket files are validated and removed ONLY by
-//!   the caller after acquiring `.daemon.lock`, and [`UdsServerHandle`] removes ONLY the socket
-//!   path it successfully bound.
+//!   `chmod 0o600` and Windows `AF_UNIX` sockets receive a protected current-user DACL immediately
+//!   after bind; stale socket files are validated and removed ONLY by the caller after acquiring
+//!   `.daemon.lock`, and [`UdsServerHandle`] removes ONLY the socket path it successfully bound.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -289,6 +289,15 @@ impl UdsServerHandle {
                 socket_path.display()
             )
         })?;
+        if let Err(err) = keyring_core::vault::enforce_owner_only_path_permissions(&socket_path) {
+            drop(listener);
+            let _ = fs::remove_file(&socket_path);
+            return Err(format!(
+                "failed to enforce owner-only DACL on {} Windows AF_UNIX socket '{}': {err}",
+                plane.label(),
+                socket_path.display()
+            ));
+        }
 
         let win_state = Arc::new(WindowsShutdownState::new(socket_path.clone()));
         let state_for_accept = Arc::clone(&win_state);

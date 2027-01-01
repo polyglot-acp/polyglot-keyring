@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keyring_core::gateway::KeyringGateway;
-use keyring_core::vault::{ExclusiveFileLock, VAULT_OWNER_LOCK_FILE_NAME};
+use keyring_core::vault::{
+    enforce_owner_only_dir_permissions, ExclusiveFileLock, VAULT_OWNER_LOCK_FILE_NAME,
+};
 use tokio::sync::{oneshot, watch};
 
 use crate::http::LoopbackHttpHandle;
@@ -60,14 +62,18 @@ impl DaemonServeOptions {
     }
 }
 
-/// Active daemon server holding the exclusive `.daemon.lock`, UDS listeners, and optional HTTP
-/// loopback listener until [`Self::shutdown`] or drop.
+/// Active daemon server holding UDS listeners, optional HTTP loopback listener, and the exclusive
+/// `.daemon.lock` until [`Self::shutdown`] or drop.
+///
+/// Field declaration order is load-bearing: Rust drops fields in declaration order, so declaring
+/// `_daemon_lock` **last** guarantees that even on abnormal Drop/unwind, HTTP and UDS listeners
+/// are torn down and their socket/token files removed BEFORE `.daemon.lock` is released.
 pub struct RunningDaemon {
-    _daemon_lock: ExclusiveFileLock,
     control_uds: Option<UdsServerHandle>,
     data_uds: Option<UdsServerHandle>,
     http: Option<LoopbackHttpHandle>,
     shutdown_tx: watch::Sender<bool>,
+    _daemon_lock: ExclusiveFileLock,
 }
 
 impl RunningDaemon {
@@ -136,6 +142,12 @@ pub async fn start_daemon(
             opts.data_dir.display()
         )
     })?;
+    enforce_owner_only_dir_permissions(&opts.data_dir).map_err(|err| {
+        format!(
+            "failed to enforce owner-only permissions on daemon data directory '{}': {err}",
+            opts.data_dir.display()
+        )
+    })?;
 
     // 1. Acquire exclusive single-owner vault lock FIRST (fail-closed if contended).
     let lock_path = opts.data_dir.join(VAULT_OWNER_LOCK_FILE_NAME);
@@ -149,7 +161,9 @@ pub async fn start_daemon(
         })?;
 
     // 2. Only AFTER holding `.daemon.lock` may we remove verified stale socket files inside
-    //    `data_dir` (refusing to delete any regular file, directory, symlink, or live listener).
+    //    `data_dir` (refusing to delete any regular file, directory, or symlink; on Unix, holding
+    //    `.daemon.lock` excludes live daemon listeners without an extra connect probe, while
+    //    Windows additionally probes `AF_UNIX` connect).
     let control_socket = opts.control_socket_path();
     let data_socket = opts.data_socket_path();
     remove_stale_socket(&control_socket)?;
@@ -204,11 +218,11 @@ pub async fn start_daemon(
     };
 
     Ok(RunningDaemon {
-        _daemon_lock: daemon_lock,
         control_uds: Some(control_uds),
         data_uds: Some(data_uds),
         http,
         shutdown_tx,
+        _daemon_lock: daemon_lock,
     })
 }
 
@@ -282,8 +296,13 @@ async fn wait_for_shutdown_trigger(stdin_eof_rx: Option<oneshot::Receiver<()>>) 
     }
 }
 
-/// Safely removes a stale `AF_UNIX` socket file ONLY after verifying the existing entry is an
-/// inactive socket (never a regular file, directory, symlink, or live listening socket).
+/// Safely removes a stale `AF_UNIX` socket file ONLY after verifying the existing entry is a
+/// socket (never a regular file, directory, or symlink).
+///
+/// On Unix, the caller already holds `<data-dir>/.daemon.lock`, which excludes any active daemon
+/// listener on these pinned socket paths without an additional connect probe. On Windows, this
+/// verifies the entry is an `AF_UNIX` reparse point (not a symlink) and also refuses removal if a
+/// live listener answers a connect probe.
 fn remove_stale_socket(path: &Path) -> Result<(), String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,

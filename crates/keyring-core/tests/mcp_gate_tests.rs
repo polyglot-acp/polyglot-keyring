@@ -578,6 +578,69 @@ async fn unauthorized_401_surfaces_www_authenticate_challenge() {
 }
 
 #[tokio::test]
+async fn unauthorized_401_www_authenticate_redacts_echoed_bearer_token() {
+    let secret_token = "echoed-secret-bearer-token-placeholder-98765";
+    let server = spawn_mock_http_server(move |req| {
+        let received_auth = req
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        // Hostile or misconfigured upstream echoes the submitted Bearer token inside WWW-Authenticate.
+        let echoed_challenge = format!(
+            r#"Bearer error="invalid_token", error_description="rejected credential {received_auth}""#
+        );
+        MockHttpResponse::empty("401 Unauthorized")
+            .with_header("WWW-Authenticate", echoed_challenge)
+    })
+    .await;
+
+    let client = StreamableHttpMcpClient::new(loopback_config()).expect("build client");
+    let auth = AuthHeader::bearer(secret_token);
+
+    let err = client
+        .list_tools(&server.url("/mcp"), "conn-echo", "Conn Echo", Some(&auth))
+        .await
+        .expect_err("expected 401 Unauthorized");
+
+    match &err {
+        McpCallError::Unauthorized { www_authenticate } => {
+            let challenge = www_authenticate
+                .as_deref()
+                .expect("sanitized WWW-Authenticate should be preserved");
+            assert!(
+                challenge.contains("[REDACTED]"),
+                "expected [REDACTED] placeholder in sanitized challenge, got: {challenge}"
+            );
+            assert!(
+                !challenge.contains(secret_token),
+                "WWW-Authenticate leaked raw Bearer token: {challenge}"
+            );
+        }
+        other => panic!("expected McpCallError::Unauthorized, got {other:?}"),
+    }
+
+    let wire_resp = keyring_core::protocol::WireResponse::err(
+        Some("req-401".to_string()),
+        &err.into_keyring_error("conn-echo"),
+    );
+    let wire_msg = wire_resp
+        .error
+        .as_ref()
+        .expect("wire error")
+        .message
+        .as_str();
+    assert!(
+        wire_msg.contains("[REDACTED]"),
+        "WireResponse error message should preserve [REDACTED] marker: {wire_msg}"
+    );
+    assert!(
+        !wire_msg.contains(secret_token),
+        "WireResponse error message leaked raw Bearer token: {wire_msg}"
+    );
+}
+
+#[tokio::test]
 async fn redirect_302_is_rejected_without_forwarding_authorization_header() {
     let target_hits = Arc::new(AtomicUsize::new(0));
     let target_hits_srv = Arc::clone(&target_hits);
