@@ -10,9 +10,18 @@
 //! - Full header + context AAD binding (`v1`, `alg`, `key_id`, `connector_id`, `endpoint_url`, `epoch`).
 //! - Cross-process exclusive transaction locking via [`VaultStore::lock_exclusive`].
 
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use fs2::FileExt;
+use rand::RngCore;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::config::KeyringConfig;
 use crate::error::{KeyringError, KeyringResult};
@@ -48,6 +57,10 @@ fn allocate_next_epoch(snapshot: &mut VaultSnapshot) -> KeyringResult<u64> {
     })?;
     Ok(allocated)
 }
+
+/// Unsealed prior credential snapshot returned by credential-clearing operations so callers can
+/// perform upstream RFC 7009 token revocation after local destruction.
+pub type PriorCredentialTuple = (Option<SecretPayload>, CredentialMetadata, ConnectorConfig);
 
 /// Synchronized manager coordinating connector metadata, AAD-bound credential envelopes, and
 /// per-connector tool catalog caches.
@@ -257,6 +270,31 @@ impl VaultManager {
             return Ok(false);
         }
 
+        self.commit_vault_with_catalog_eviction(&snapshot, Some(id))?;
+        Ok(true)
+    }
+
+    /// Atomically verifies that connector `id` is still at `expected_epoch` inside `.vault.lock`
+    /// before deleting its configuration, encrypted credentials, and cached tool catalog.
+    ///
+    /// Returns `Ok(true)` if the connector matched `expected_epoch` and was deleted, `Ok(false)`
+    /// if the connector was already absent, or `Err(KeyringError::Upstream)` if a concurrent
+    /// reconfiguration or re-login advanced `credential_epoch` (preventing accidental deletion of
+    /// a newly configured connector after a slow remote revocation).
+    pub fn delete_connector_if_epoch(&self, id: &str, expected_epoch: u64) -> KeyringResult<bool> {
+        let _guard = self.acquire_lock()?;
+        let mut snapshot = self.store.load_vault()?;
+        let Some(existing) = snapshot.connectors.get(id) else {
+            return Ok(false);
+        };
+        if existing.config.credential_epoch != expected_epoch {
+            return Err(KeyringError::Upstream(format!(
+                "connector '{id}' changed concurrently during deletion (expected epoch {expected_epoch}, current {}); refusing stale delete",
+                existing.config.credential_epoch
+            )));
+        }
+
+        snapshot.connectors.remove(id);
         self.commit_vault_with_catalog_eviction(&snapshot, Some(id))?;
         Ok(true)
     }
@@ -491,7 +529,19 @@ impl VaultManager {
         &self,
         id: &str,
         needs_reauth: bool,
-    ) -> KeyringResult<Option<(Option<SecretPayload>, CredentialMetadata, ConnectorConfig)>> {
+    ) -> KeyringResult<Option<PriorCredentialTuple>> {
+        self.clear_credentials_returning_epoch(id, needs_reauth)
+            .map(|(_, prior)| prior)
+    }
+
+    /// Identical to [`Self::clear_credentials`], additionally returning the newly allocated
+    /// post-revocation `credential_epoch` so callers (such as `KeyringGateway::delete_connector`)
+    /// can perform epoch-guarded CAS deletion after completing remote RFC 7009 revocation.
+    pub fn clear_credentials_returning_epoch(
+        &self,
+        id: &str,
+        needs_reauth: bool,
+    ) -> KeyringResult<(u64, Option<PriorCredentialTuple>)> {
         let _guard = self.acquire_lock()?;
         let mut snapshot = self.store.load_vault()?;
         let (prior_meta, prior_config, prior_envelope) = {
@@ -540,7 +590,7 @@ impl VaultManager {
         record.config.updated_at = Utc::now();
 
         self.commit_vault_with_catalog_eviction(&snapshot, Some(id))?;
-        Ok(prior_result)
+        Ok((next_epoch, prior_result))
     }
 
     /// Loads the current non-secret tool catalog cache snapshot.
@@ -703,4 +753,283 @@ fn build_connector_summary(
         expires_at: record.credential_meta.expires_at,
         cached_tool_count,
     }
+}
+
+/// Non-blocking cross-process exclusive file lock guard (`fs2::FileExt::try_lock_exclusive`).
+///
+/// Used by `keyring-daemon` to guarantee at most one active daemon owns a vault directory
+/// (`.daemon.lock`), preventing dual processes from racing on rotating OAuth refresh tokens.
+#[derive(Debug)]
+pub struct ExclusiveFileLock {
+    file: File,
+}
+
+impl ExclusiveFileLock {
+    /// Attempts to acquire an OS-enforced non-blocking exclusive lock on `path`.
+    ///
+    /// Returns `Ok(Some(lock))` when acquired, `Ok(None)` when another process/handle already
+    /// holds the lock, or `Err(KeyringError::VaultStorage)` on unexpected filesystem errors.
+    pub fn try_acquire(path: &Path) -> KeyringResult<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    KeyringError::VaultStorage(format!(
+                        "failed to create lockfile parent directory: {err}"
+                    ))
+                })?;
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).map_err(|err| {
+            KeyringError::VaultStorage(format!("failed to open exclusive lockfile: {err}"))
+        })?;
+
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(err) if is_lock_contended(&err) => Ok(None),
+            Err(err) => Err(KeyringError::VaultStorage(format!(
+                "failed to acquire exclusive lockfile: {err}"
+            ))),
+        }
+    }
+}
+
+impl Drop for ExclusiveFileLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+fn is_lock_contended(err: &std::io::Error) -> bool {
+    let contended = fs2::lock_contended_error();
+    err.kind() == contended.kind()
+        || (contended.raw_os_error().is_some() && err.raw_os_error() == contended.raw_os_error())
+}
+
+/// Generates a 256-bit cryptographically random token from the OS CSPRNG (`OsRng`), encoded as
+/// URL-safe unpadded Base64 inside [`Zeroizing`] memory.
+pub fn generate_high_entropy_token_b64() -> Zeroizing<String> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(raw.as_mut());
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_slice()))
+}
+
+/// Atomically writes `content` to `path` with owner-only filesystem permissions (Unix `0o600`,
+/// Windows protected current-user-SID DACL) via a same-directory temporary file and rename.
+pub fn write_owner_only_secret_file(path: &Path, content: &[u8]) -> KeyringResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| {
+        KeyringError::VaultStorage(format!("failed to create secret file directory: {err}"))
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret-file");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        enforce_owner_only_path_permissions(&tmp_path)?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(KeyringError::VaultStorage(format!(
+            "failed to write owner-only file '{file_name}': {err}"
+        )));
+    }
+    Ok(())
+}
+
+/// Enforces owner-only filesystem permissions (Unix `0o600`, Windows protected current-user-SID
+/// DACL) on an existing file path.
+pub fn enforce_owner_only_path_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        enforce_windows_current_user_dacl(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn enforce_windows_current_user_dacl(path: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
+        HLOCAL,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by `OpenProcessToken`.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMemGuard(HLOCAL);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by Win32 security conversion APIs.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; `token` receives the handle.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: Passing null queries the required byte length into `needed`.
+    let _ = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    // SAFETY: `GetLastError` reads the calling thread's error slot.
+    let probe_err = unsafe { GetLastError() };
+    if probe_err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+        return Err(std::io::Error::from_raw_os_error(probe_err as i32));
+    }
+
+    let mut token_buf = vec![0u8; needed as usize];
+    // SAFETY: `token_buf` has `needed` bytes for `TOKEN_USER`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            token_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` prefix in `token_buf`.
+    let user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    let mut sid_wstr: *mut u16 = ptr::null_mut();
+    // SAFETY: `user_sid` is a valid PSID from `GetTokenInformation`.
+    let converted = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_wstr) };
+    if converted == 0 || sid_wstr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sid_guard = LocalMemGuard(sid_wstr as HLOCAL);
+
+    let mut sid_len = 0usize;
+    // SAFETY: `ConvertSidToStringSidW` guarantees a NUL-terminated UTF-16 buffer.
+    while unsafe { *sid_wstr.add(sid_len) } != 0 {
+        sid_len += 1;
+    }
+    // SAFETY: Slice covers `sid_len` valid UTF-16 code units.
+    let sid_str =
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) });
+
+    let sddl = format!("D:P(A;;FA;;;{sid_str})");
+    let sddl_wide: Vec<u16> = OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut sec_desc: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sec_desc` is freed by `LocalMemGuard`.
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sec_desc,
+            ptr::null_mut(),
+        )
+    };
+    if sd_ok == 0 || sec_desc.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMemGuard(sec_desc as HLOCAL);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    // SAFETY: `sec_desc` is a valid security descriptor created above.
+    let got_dacl = unsafe {
+        GetSecurityDescriptorDacl(sec_desc, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    };
+    if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `path_wide` is NUL-terminated UTF-16 and `dacl` points inside live `sec_desc`.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            path_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
 }

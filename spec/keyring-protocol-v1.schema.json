@@ -44,6 +44,7 @@
               "connector.set_policy",
               "connector.set_api_key",
               "connector.start_oauth",
+              "connector.oauth_status",
               "connector.complete_oauth_callback",
               "connector.revoke",
               "connector.sync_catalog"
@@ -75,6 +76,19 @@
       "then": {
         "properties": {
           "payload": { "$ref": "#/$defs/UpsertConnectorPayload" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": { "const": "control" },
+          "op": { "const": "connector.oauth_status" }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": { "$ref": "#/$defs/OAuthStatusPayload" }
         }
       }
     },
@@ -143,6 +157,14 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "staticClientId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "OAuthStatusPayload": {
+      "type": "object",
+      "required": ["state"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "type": "string", "minLength": 1 }
       }
     },
     "SearchToolsPayload": {

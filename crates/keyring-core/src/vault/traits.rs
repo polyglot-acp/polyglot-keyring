@@ -239,10 +239,6 @@ pub struct StoredConnectorRecord {
     pub credential_meta: CredentialMetadata,
 }
 
-fn default_next_credential_epoch() -> u64 {
-    1
-}
-
 /// Versioned persistence snapshot of all connectors and encrypted envelopes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -253,7 +249,6 @@ pub struct VaultSnapshot {
     ///
     /// Guarantees credential epochs are never reused within a vault—even if a connector is deleted
     /// and recreated under the exact same `connector_id`.
-    #[serde(default = "default_next_credential_epoch")]
     pub next_credential_epoch: u64,
     /// Map from `connector_id` -> [`StoredConnectorRecord`].
     #[serde(default)]
