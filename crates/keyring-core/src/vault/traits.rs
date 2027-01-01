@@ -1,0 +1,221 @@
+//! Two-axis provider-agnostic vault contracts (`RootKeyProvider` x `VaultStore`).
+//!
+//! Origin: `ADR 0001` Section 2.
+//! Purpose / invariant: Decouples `keyring-core` completely from OS/hardware keystores and
+//! storage media while guaranteeing fail-closed root trust, unified AES-256-GCM + AAD envelope
+//! semantics, and clean zeroization of plaintext secrets in memory.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::error::KeyringResult;
+use crate::protocol::{ConnectorConfig, SecretEnvelope, SecurityLevel, ToolDescriptor};
+
+/// 32-byte (256-bit) local Key Encryption Key held strictly in zeroized memory.
+pub type MasterKey = Zeroizing<[u8; 32]>;
+
+/// Key material metadata plus 32-byte KEK returned by a [`RootKeyProvider`].
+pub struct LoadedMasterKey {
+    /// Stable generation identifier written into every [`SecretEnvelope::key_id`].
+    pub key_id: String,
+    /// Zeroized 256-bit AES-GCM Key Encryption Key.
+    pub key: MasterKey,
+}
+
+impl std::fmt::Debug for LoadedMasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedMasterKey")
+            .field("key_id", &self.key_id)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Persisted wrapped-KEK slot used by wrap-based providers (Windows DPAPI, Android Keystore).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedKekRecord {
+    /// Envelope schema version (pinned to `1`).
+    pub v: u32,
+    /// Owning `RootKeyProvider::backend_id()`.
+    pub backend_id: String,
+    /// KEK generation identifier (e.g. `"kek-1"`).
+    pub key_id: String,
+    /// Base64-encoded platform-wrapped KEK ciphertext.
+    pub wrapped_b64: String,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Slot persistence callback supplied to [`RootKeyProvider`] for backends that wrap a KEK blob
+/// (Windows DPAPI, Android Keystore) rather than storing raw key bytes inside an OS KV vault.
+pub trait WrappedKeySlot: Send + Sync {
+    /// Loads the wrapped KEK record if one has been created for this vault.
+    fn load_wrapped_kek(&self) -> KeyringResult<Option<WrappedKekRecord>>;
+
+    /// Atomically persists a wrapped KEK record.
+    fn save_wrapped_kek(&self, record: &WrappedKekRecord) -> KeyringResult<()>;
+
+    /// Removes the persisted wrapped KEK record (for key destruction/reset).
+    fn delete_wrapped_kek(&self) -> KeyringResult<()>;
+}
+
+/// Axis 1: Platform- and hardware-agnostic root trust provider (`ADR 0001`).
+///
+/// Implementations MUST fail closed with `KeyringError::VaultUnavailable` when root trust is
+/// locked or missing; silent plaintext fallback is strictly forbidden.
+pub trait RootKeyProvider: Send + Sync {
+    /// Stable backend identifier (e.g. `"win-dpapi"`, `"macos-keychain"`, `"android-keystore"`).
+    fn backend_id(&self) -> &'static str;
+
+    /// Hardware/OS security tier advertised to the Host Control Plane UI.
+    fn security_level(&self) -> SecurityLevel;
+
+    /// Loads or initializes the local 256-bit KEK using the OS/hardware root of trust.
+    fn load_or_create_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey>;
+
+    /// Deletes the OS/hardware root key material and any wrapped slot record.
+    fn delete_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<()>;
+}
+
+/// Non-secret OAuth metadata stored alongside an encrypted credential envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialMetadata {
+    /// Optional access token UTC expiry timestamp used for on-demand refresh lead check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Whether the encrypted payload contains an OAuth `refresh_token`.
+    #[serde(default)]
+    pub has_refresh_token: bool,
+    /// Dynamically discovered RFC 8414 token endpoint URL (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    /// Dynamically discovered RFC 7009 revocation endpoint URL (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
+    /// Authorization server issuer URL verified via RFC 9207.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// OAuth `client_id` obtained via DCR or static config (non-secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Granted scopes if reported by the token endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Marks credentials as requiring interactive re-auth (e.g., refresh token rejected).
+    #[serde(default)]
+    pub needs_reauth: bool,
+}
+
+/// Plaintext secret payload serialized ONLY inside an AES-256-GCM [`SecretEnvelope`].
+///
+/// Automatically zeroized on drop and redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SecretPayload {
+    /// Static API key secret.
+    ApiKey {
+        /// Raw API key string.
+        api_key: String,
+    },
+    /// OAuth 2.1 token set (and optional confidential client secret).
+    OAuthTokens {
+        /// Current OAuth access token.
+        access_token: String,
+        /// Optional rotating OAuth refresh token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_token: Option<String>,
+        /// Optional confidential `client_secret` if issued during registration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<String>,
+        /// Token type (typically `"Bearer"`).
+        #[serde(default)]
+        token_type: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for SecretPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey { .. } => f.write_str("SecretPayload::ApiKey([REDACTED])"),
+            Self::OAuthTokens {
+                refresh_token,
+                client_secret,
+                token_type,
+                ..
+            } => f
+                .debug_struct("SecretPayload::OAuthTokens")
+                .field("access_token", &"[REDACTED]")
+                .field("has_refresh_token", &refresh_token.is_some())
+                .field("has_client_secret", &client_secret.is_some())
+                .field("token_type", token_type)
+                .finish(),
+        }
+    }
+}
+
+/// One connector entry persisted inside [`VaultSnapshot`] (ciphertext only; zero plaintext).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredConnectorRecord {
+    /// Non-secret connector configuration.
+    pub config: ConnectorConfig,
+    /// Optional AEAD-encrypted credential envelope bound via AAD to `(id, endpoint_url, epoch)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_envelope: Option<SecretEnvelope>,
+    /// Non-secret credential metadata (expiry, endpoints, client_id).
+    #[serde(default)]
+    pub credential_meta: CredentialMetadata,
+}
+
+/// Versioned persistence snapshot of all connectors and encrypted envelopes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSnapshot {
+    /// Snapshot schema version (pinned to `1`).
+    pub schema_version: u32,
+    /// Map from `connector_id` -> [`StoredConnectorRecord`].
+    #[serde(default)]
+    pub connectors: BTreeMap<String, StoredConnectorRecord>,
+}
+
+impl Default for VaultSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            connectors: BTreeMap::new(),
+        }
+    }
+}
+
+/// Separate rebuildable cache of non-secret external MCP tool descriptors.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogCacheSnapshot {
+    /// Cache schema version (pinned to `1`).
+    pub schema_version: u32,
+    /// Map from `connector_id` -> cached [`ToolDescriptor`] list.
+    #[serde(default)]
+    pub tools_by_connector: BTreeMap<String, Vec<ToolDescriptor>>,
+}
+
+/// Axis 2: Persistence-medium-agnostic vault storage backend (`ADR 0001`).
+///
+/// Default implementation is `AtomicFileVaultStore` (zero SQLite); tests inject `InMemoryVaultStore`.
+pub trait VaultStore: WrappedKeySlot + Send + Sync {
+    /// Loads the current connector & ciphertext snapshot (returns default empty snapshot if absent).
+    fn load_vault(&self) -> KeyringResult<VaultSnapshot>;
+
+    /// Atomically persists the entire connector & ciphertext snapshot.
+    fn save_vault(&self, snapshot: &VaultSnapshot) -> KeyringResult<()>;
+
+    /// Loads the rebuildable non-secret tool catalog cache.
+    fn load_catalog_cache(&self) -> KeyringResult<CatalogCacheSnapshot>;
+
+    /// Atomically persists the rebuildable non-secret tool catalog cache.
+    fn save_catalog_cache(&self, cache: &CatalogCacheSnapshot) -> KeyringResult<()>;
+}

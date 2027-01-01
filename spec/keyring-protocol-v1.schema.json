@@ -1,0 +1,172 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://polyglot.dev/schemas/keyring-protocol-v1.schema.json",
+  "title": "Polyglot Keyring Protocol v1",
+  "description": "Two-plane local RPC contract (Host Control Plane and Agent Data Plane) shared across polyglot-keyring daemon/FFI, polyglot-acpd, polyglot-client, and polyglot-mobile.",
+  "type": "object",
+  "required": ["version", "plane", "op", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Wire protocol version pinned to 1."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional correlation identifier."
+    },
+    "plane": {
+      "enum": ["control", "data"],
+      "description": "Strict authorization plane separation: host-only 'control' vs agent-accessible 'data'."
+    },
+    "op": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Operation name within the selected plane."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Operation-specific request payload."
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "plane": { "const": "control" } } },
+      "then": {
+        "properties": {
+          "op": {
+            "enum": [
+              "vault.status",
+              "connector.list",
+              "connector.upsert",
+              "connector.delete",
+              "connector.set_policy",
+              "connector.set_api_key",
+              "connector.start_oauth",
+              "connector.complete_oauth_callback",
+              "connector.revoke",
+              "connector.sync_catalog"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "plane": { "const": "data" } } },
+      "then": {
+        "properties": {
+          "op": {
+            "enum": [
+              "external_mcp.search",
+              "external_mcp.call"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": { "const": "control" },
+          "op": { "const": "connector.upsert" }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": { "$ref": "#/$defs/UpsertConnectorPayload" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": { "const": "data" },
+          "op": { "const": "external_mcp.search" }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": { "$ref": "#/$defs/SearchToolsPayload" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": { "const": "data" },
+          "op": { "const": "external_mcp.call" }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": { "$ref": "#/$defs/CallToolPayload" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "AuthMode": {
+      "type": "string",
+      "enum": ["oauth21", "api_key"]
+    },
+    "PermissionPolicy": {
+      "type": "string",
+      "enum": ["standard", "read_only"]
+    },
+    "CallerContext": {
+      "type": "object",
+      "required": ["nodeId", "sessionId"],
+      "additionalProperties": false,
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "providerId": { "type": "string" },
+        "bypassPermissions": { "type": "boolean", "default": false },
+        "approvalToken": { "type": "string" }
+      }
+    },
+    "UpsertConnectorPayload": {
+      "type": "object",
+      "required": ["id", "name", "endpointUrl", "authMode"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "endpointUrl": { "type": "string", "minLength": 1 },
+        "authMode": { "$ref": "#/$defs/AuthMode" },
+        "policy": { "$ref": "#/$defs/PermissionPolicy" },
+        "apiKeyHeaderName": { "type": "string", "minLength": 1 },
+        "apiKeyPrefix": { "type": "string" },
+        "oauthScopes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "staticClientId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SearchToolsPayload": {
+      "type": "object",
+      "required": ["caller"],
+      "additionalProperties": false,
+      "properties": {
+        "caller": { "$ref": "#/$defs/CallerContext" },
+        "query": { "type": "string" },
+        "connectorId": { "type": "string" },
+        "readOnlyOnly": { "type": "boolean" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "CallToolPayload": {
+      "type": "object",
+      "required": ["caller", "connectorId", "toolName", "arguments"],
+      "additionalProperties": false,
+      "properties": {
+        "caller": { "$ref": "#/$defs/CallerContext" },
+        "connectorId": { "type": "string", "minLength": 1 },
+        "toolName": { "type": "string", "minLength": 1 },
+        "arguments": { "type": "object" }
+      }
+    }
+  }
+}

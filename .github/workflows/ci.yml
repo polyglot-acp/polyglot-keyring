@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  spec-validate:
+    name: Validate JSON & YAML Specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install schema validators
+        run: python -m pip install --upgrade pip jsonschema
+
+      - name: Validate JSON Schemas and golden fixtures
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          from jsonschema import Draft202012Validator
+
+          root = pathlib.Path(".")
+          schema_paths = sorted((root / "spec").glob("*.schema.json"))
+          assert schema_paths, "no spec/*.schema.json files found"
+          for path in schema_paths:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              Draft202012Validator.check_schema(data)
+              print(f"OK schema: {path}")
+
+          protocol_schema = json.loads(
+              (root / "spec/keyring-protocol-v1.schema.json").read_text(encoding="utf-8")
+          )
+          protocol_validator = Draft202012Validator(protocol_schema)
+
+          golden_path = root / "spec/fixtures/keyring_protocol_v1_golden.json"
+          golden = json.loads(golden_path.read_text(encoding="utf-8"))
+          assert isinstance(golden.get("cases"), dict) and golden["cases"], "empty golden fixtures"
+          for case_name, envelope in golden["cases"].items():
+              protocol_validator.validate(envelope)
+              print(f"OK keyring golden fixture: {case_name}")
+
+          oauth_fixture = root / "spec/fixtures/oauth_discovery_golden.json"
+          oauth_data = json.loads(oauth_fixture.read_text(encoding="utf-8"))
+          assert oauth_data.get("protectedResourceMetadata"), "missing PRM fixture"
+          assert oauth_data.get("authorizationServerMetadata"), "missing AS metadata fixture"
+          print(f"OK oauth discovery fixture: {oauth_fixture}")
+          PY
+
+  rust-workspace:
+    name: Rust fmt, clippy, test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Dry-run polyglot-keyring --check
+        run: cargo run -p keyring-daemon -- --check
+
+  rust-windows:
+    name: Rust clippy, test, FFI build (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release keyring-ffi and keyring-daemon
+        run: cargo build --release -p keyring-ffi -p keyring-daemon

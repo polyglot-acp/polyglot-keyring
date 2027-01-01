@@ -1,0 +1,65 @@
+{
+  "cases": {
+    "control_upsert_oauth_connector": {
+      "version": 1,
+      "id": "req-0001",
+      "plane": "control",
+      "op": "connector.upsert",
+      "payload": {
+        "id": "example-tracker",
+        "name": "Example Tracker MCP",
+        "endpointUrl": "https://mcp.example.com/mcp",
+        "authMode": "oauth21",
+        "policy": "standard",
+        "oauthScopes": ["read", "write"]
+      }
+    },
+    "control_revoke_connector": {
+      "version": 1,
+      "id": "req-0002",
+      "plane": "control",
+      "op": "connector.revoke",
+      "payload": {
+        "connectorId": "example-tracker"
+      }
+    },
+    "data_search_tools": {
+      "version": 1,
+      "id": "req-0003",
+      "plane": "data",
+      "op": "external_mcp.search",
+      "payload": {
+        "caller": {
+          "nodeId": "node-example-01",
+          "sessionId": "session-example-01",
+          "providerId": "example-agent",
+          "bypassPermissions": false
+        },
+        "query": "issue list",
+        "connectorId": "example-tracker",
+        "readOnlyOnly": true,
+        "limit": 10
+      }
+    },
+    "data_call_tool": {
+      "version": 1,
+      "id": "req-0004",
+      "plane": "data",
+      "op": "external_mcp.call",
+      "payload": {
+        "caller": {
+          "nodeId": "node-example-01",
+          "sessionId": "session-example-01",
+          "providerId": "example-agent",
+          "bypassPermissions": false
+        },
+        "connectorId": "example-tracker",
+        "toolName": "list_issues",
+        "arguments": {
+          "team": "example-team",
+          "limit": 5
+        }
+      }
+    }
+  }
+}
