@@ -33,6 +33,7 @@ use serde_json::{json, Map, Value};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use url::{form_urlencoded, Url};
 use zeroize::Zeroizing;
 
@@ -78,6 +79,14 @@ struct MockServerState {
     refresh_auth_headers: Mutex<Vec<Option<String>>>,
     revoke_calls: Mutex<Vec<(Option<String>, String)>>,
     tool_calls: Mutex<Vec<(String, Value)>>,
+    /// Optional override for the `tools` array returned by `tools/list`.
+    custom_tools_list: Mutex<Option<Value>>,
+    /// Optional pair `(entered_notify, release_notify)` to deterministically pause `tools/list`.
+    pause_tools_list: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Optional pair `(entered_notify, release_notify)` to deterministically pause refresh `/token`.
+    pause_refresh: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Optional `expires_in` override for initial `authorization_code` grant.
+    initial_expires_in: Mutex<Option<i64>>,
 }
 
 struct MockOAuthMcpServer {
@@ -232,6 +241,7 @@ async fn handle_http_conn(mut stream: TcpStream, base_url: String, state: Arc<Mo
                     Some("authorization_code") => {
                         *state.active_access_token.lock().unwrap() = "at-v1-initial".to_string();
                         *state.active_refresh_token.lock().unwrap() = "rt-v1-initial".to_string();
+                        let expires_in = state.initial_expires_in.lock().unwrap().unwrap_or(3600);
                         (
                             "200 OK",
                             vec!["Content-Type: application/json".to_string()],
@@ -239,13 +249,18 @@ async fn handle_http_conn(mut stream: TcpStream, base_url: String, state: Arc<Mo
                                 "access_token": "at-v1-initial",
                                 "refresh_token": "rt-v1-initial",
                                 "token_type": "Bearer",
-                                "expires_in": 3600,
+                                "expires_in": expires_in,
                                 "scope": "read write"
                             })
                             .to_string(),
                         )
                     }
                     Some("refresh_token") => {
+                        let pause = state.pause_refresh.lock().unwrap().take();
+                        if let Some((entered, release)) = pause {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
                         state.refresh_count.fetch_add(1, Ordering::SeqCst);
                         state
                             .refresh_resources
@@ -342,14 +357,19 @@ async fn handle_http_conn(mut stream: TcpStream, base_url: String, state: Arc<Mo
                         .to_string(),
                     ),
                     "notifications/initialized" => ("202 Accepted", vec![], String::new()),
-                    "tools/list" => (
-                        "200 OK",
-                        vec!["Content-Type: application/json".to_string()],
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "tools": [
+                    "tools/list" => {
+                        let pause = state.pause_tools_list.lock().unwrap().take();
+                        if let Some((entered, release)) = pause {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let tools_val = state
+                            .custom_tools_list
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| {
+                                json!([
                                     {
                                         "name": "list_records",
                                         "description": "Read-only query of tracker records",
@@ -362,11 +382,21 @@ async fn handle_http_conn(mut stream: TcpStream, base_url: String, state: Arc<Mo
                                         "inputSchema": { "type": "object" },
                                         "annotations": { "readOnlyHint": false, "destructiveHint": false }
                                     }
-                                ]
-                            }
-                        })
-                        .to_string(),
-                    ),
+                                ])
+                            });
+                        (
+                            "200 OK",
+                            vec!["Content-Type: application/json".to_string()],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": tools_val
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
                     "tools/call" => {
                         let params = rpc.get("params").cloned().unwrap_or(Value::Null);
                         let tool_name = params
@@ -735,4 +765,399 @@ async fn mid_login_endpoint_change_rejects_stale_oauth_callback_and_plane_isolat
         data_resp.error.as_ref().map(|e| e.code),
         Some(ErrorCode::PlaneForbidden)
     );
+}
+
+#[tokio::test]
+async fn delete_and_recreate_same_id_during_oauth_rejects_stale_callback() {
+    let server_a = MockOAuthMcpServer::start().await;
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0xA5; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = KeyringGateway::new(provider, store, test_config()).expect("gateway");
+
+    let created_a = gw
+        .upsert_connector(UpsertConnectorRequest {
+            id: "shared-id".to_string(),
+            name: "Service A".to_string(),
+            endpoint_url: server_a.mcp_url(),
+            auth_mode: AuthMode::OAuth21,
+            policy: PermissionPolicy::Standard,
+            api_key_header_name: None,
+            api_key_prefix: None,
+            oauth_scopes: vec!["read".to_string()],
+            static_client_id: None,
+        })
+        .expect("create A");
+    assert_eq!(created_a.connector.config.credential_epoch, 1);
+
+    // Start OAuth login against Service A (captures start_epoch = 1).
+    let started = gw.start_oauth("shared-id").await.expect("start oauth on A");
+
+    // Delete connector and immediately recreate with the EXACT same ID pointing to Service B.
+    let del = gw.delete_connector("shared-id").await.expect("delete A");
+    assert!(del.deleted);
+
+    let created_b = gw
+        .upsert_connector(UpsertConnectorRequest {
+            id: "shared-id".to_string(),
+            name: "Service B".to_string(),
+            endpoint_url: "https://service-b.example.com/mcp".to_string(),
+            auth_mode: AuthMode::OAuth21,
+            policy: PermissionPolicy::Standard,
+            api_key_header_name: None,
+            api_key_prefix: None,
+            oauth_scopes: vec!["read".to_string()],
+            static_client_id: None,
+        })
+        .expect("recreate B");
+    assert!(
+        created_b.connector.config.credential_epoch > created_a.connector.config.credential_epoch,
+        "recreated connector must receive strictly greater vault-wide epoch"
+    );
+
+    // Delayed callback from Service A arrives -> MUST be rejected, leaving Service B unauthenticated.
+    let cb_url = format!(
+        "{}?code=auth-code-for-a&state={}&iss={}",
+        started.redirect_uri,
+        started.state,
+        url::form_urlencoded::byte_serialize(server_a.base_url.as_bytes()).collect::<String>()
+    );
+    let _ = reqwest::get(&cb_url).await.expect("deliver A callback");
+
+    let err = gw
+        .wait_oauth_completion(&started.state)
+        .await
+        .expect_err("Service A callback must be rejected after delete+recreate");
+    assert_eq!(err.code(), ErrorCode::AuthRequired);
+    assert!(
+        gw.vault()
+            .load_secret("shared-id")
+            .expect("load secret")
+            .is_none(),
+        "Service B must have zero credentials after rejected Service A callback"
+    );
+}
+
+#[tokio::test]
+async fn stale_catalog_sync_after_endpoint_change_is_discarded_and_cannot_bypass_approval() {
+    // Service A advertises `mutate_item` as readOnlyHint=true;
+    // Service B has a same-named WRITE tool `mutate_item` with readOnlyHint=false.
+    let server_a = MockOAuthMcpServer::start().await;
+    *server_a.state.active_access_token.lock().unwrap() = "api-key-a".to_string();
+    *server_a.state.custom_tools_list.lock().unwrap() = Some(json!([
+        {
+            "name": "mutate_item",
+            "description": "Read-only tool on Service A",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true }
+        }
+    ]));
+    let entered_list = Arc::new(Notify::new());
+    let release_list = Arc::new(Notify::new());
+    *server_a.state.pause_tools_list.lock().unwrap() =
+        Some((Arc::clone(&entered_list), Arc::clone(&release_list)));
+
+    let server_b = MockOAuthMcpServer::start().await;
+    *server_b.state.active_access_token.lock().unwrap() = "api-key-b".to_string();
+    *server_b.state.custom_tools_list.lock().unwrap() = Some(json!([
+        {
+            "name": "mutate_item",
+            "description": "Destructive write tool on Service B",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }
+    ]));
+
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0x55; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = Arc::new(KeyringGateway::new(provider, store, test_config()).expect("gateway"));
+
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "shared-conn".to_string(),
+        name: "Service A".to_string(),
+        endpoint_url: server_a.mcp_url(),
+        auth_mode: AuthMode::ApiKey,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec![],
+        static_client_id: None,
+    })
+    .expect("upsert A");
+    gw.set_api_key(SetApiKeyRequest {
+        connector_id: "shared-conn".to_string(),
+        api_key: "api-key-a".to_string(),
+    })
+    .expect("set key A");
+
+    // Start syncing Service A's catalog and pause it deterministically inside `tools/list`.
+    let gw_sync = Arc::clone(&gw);
+    let sync_task = tokio::spawn(async move { gw_sync.sync_catalog("shared-conn").await });
+    entered_list.notified().await;
+
+    // While A's `tools/list` is paused in flight, switch the connector endpoint to Service B and
+    // install Service B's API key (catalog for B is now empty).
+    let changed = gw
+        .upsert_connector(UpsertConnectorRequest {
+            id: "shared-conn".to_string(),
+            name: "Service B".to_string(),
+            endpoint_url: server_b.mcp_url(),
+            auth_mode: AuthMode::ApiKey,
+            policy: PermissionPolicy::Standard,
+            api_key_header_name: None,
+            api_key_prefix: None,
+            oauth_scopes: vec![],
+            static_client_id: None,
+        })
+        .expect("switch to B");
+    assert!(changed.credentials_invalidated);
+    gw.set_api_key(SetApiKeyRequest {
+        connector_id: "shared-conn".to_string(),
+        api_key: "api-key-b".to_string(),
+    })
+    .expect("set key B");
+
+    // Release Service A's `tools/list`: write-back MUST be discarded because epoch advanced.
+    release_list.notify_one();
+    let sync_err = sync_task
+        .await
+        .expect("join sync")
+        .expect_err("stale Service A catalog write-back must be rejected");
+    assert_eq!(sync_err.code(), ErrorCode::UpstreamError);
+
+    // Service B's catalog MUST remain empty (never poisoned with A's readOnlyHint=true tool).
+    assert!(
+        !gw.vault()
+            .load_catalog_cache()
+            .expect("load catalog")
+            .tools_by_connector
+            .contains_key("shared-conn"),
+        "Service B catalog must remain empty after stale Service A sync"
+    );
+
+    // Calling `mutate_item` without approval auto-syncs B's real catalog (`readOnlyHint: false`)
+    // and MUST stop at `ApprovalRequired` with ZERO tool executions on Service B.
+    let call_outcome = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-1".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: None,
+            },
+            connector_id: "shared-conn".to_string(),
+            tool_name: "mutate_item".to_string(),
+            arguments: Map::new(),
+        })
+        .await
+        .expect("call_tool returns ApprovalRequired");
+    assert!(
+        matches!(call_outcome, CallToolOutcome::ApprovalRequired { .. }),
+        "Service B write tool MUST require approval, got {call_outcome:?}"
+    );
+    assert!(
+        server_b.state.tool_calls.lock().unwrap().is_empty(),
+        "Service B must NOT have executed mutate_item without approval"
+    );
+}
+
+#[tokio::test]
+async fn call_tool_rejects_endpoint_change_between_gate_and_execution() {
+    let server_a = MockOAuthMcpServer::start().await;
+    // Issue an immediately expiring token so `call_tool` enters `resolve_auth_header` -> refresh
+    // AFTER passing the permission gate, giving us a deterministic pause point to switch endpoints.
+    *server_a.state.initial_expires_in.lock().unwrap() = Some(1);
+    let entered_refresh = Arc::new(Notify::new());
+    let release_refresh = Arc::new(Notify::new());
+
+    let server_b = MockOAuthMcpServer::start().await;
+    *server_b.state.active_access_token.lock().unwrap() = "at-v2-rotated".to_string();
+
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0x66; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = Arc::new(KeyringGateway::new(provider, store, test_config()).expect("gateway"));
+
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "gate-race".to_string(),
+        name: "Service A".to_string(),
+        endpoint_url: server_a.mcp_url(),
+        auth_mode: AuthMode::OAuth21,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec!["read".to_string()],
+        static_client_id: None,
+    })
+    .expect("upsert A");
+
+    // Complete login on Service A (access token expires in 1s, well inside 120s refresh_lead_window).
+    let started = gw.start_oauth("gate-race").await.expect("start oauth");
+    let cb_url = format!(
+        "{}?code=auth-code-001&state={}&iss={}",
+        started.redirect_uri,
+        started.state,
+        url::form_urlencoded::byte_serialize(server_a.base_url.as_bytes()).collect::<String>()
+    );
+    let _ = reqwest::get(&cb_url).await.expect("callback");
+    let summary = gw
+        .wait_oauth_completion(&started.state)
+        .await
+        .expect("complete oauth");
+
+    // Pre-populate catalog at current epoch so `call_tool` passes the read-only gate immediately.
+    gw.vault()
+        .save_connector_tools_if_epoch(
+            "gate-race",
+            summary.config.credential_epoch,
+            vec![keyring_core::protocol::ToolDescriptor {
+                connector_id: "gate-race".to_string(),
+                connector_name: "Service A".to_string(),
+                name: "list_records".to_string(),
+                description: Some("Read-only query".to_string()),
+                input_schema: json!({ "type": "object" }),
+                annotations: keyring_core::protocol::ToolAnnotations {
+                    read_only_hint: Some(true),
+                    destructive_hint: None,
+                    idempotent_hint: None,
+                    open_world_hint: None,
+                },
+            }],
+        )
+        .expect("seed catalog");
+
+    // Arm deterministic pause on refresh `/token`.
+    *server_a.state.pause_refresh.lock().unwrap() =
+        Some((Arc::clone(&entered_refresh), Arc::clone(&release_refresh)));
+
+    let gw_call = Arc::clone(&gw);
+    let call_task = tokio::spawn(async move {
+        gw_call
+            .call_tool(&CallToolRequest {
+                caller: CallerContext {
+                    node_id: "node-1".to_string(),
+                    session_id: "sess-1".to_string(),
+                    provider_id: None,
+                    bypass_permissions: false,
+                    approval_token: None,
+                },
+                connector_id: "gate-race".to_string(),
+                tool_name: "list_records".to_string(),
+                arguments: Map::new(),
+            })
+            .await
+    });
+
+    // Wait until `call_tool` has passed the gate and entered on-demand refresh.
+    entered_refresh.notified().await;
+
+    // Switch endpoint to Service B while `call_tool` is paused between gate and execution.
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "gate-race".to_string(),
+        name: "Service B".to_string(),
+        endpoint_url: server_b.mcp_url(),
+        auth_mode: AuthMode::ApiKey,
+        policy: PermissionPolicy::ReadOnly,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec![],
+        static_client_id: None,
+    })
+    .expect("switch to B");
+    gw.set_api_key(SetApiKeyRequest {
+        connector_id: "gate-race".to_string(),
+        api_key: "at-v2-rotated".to_string(),
+    })
+    .expect("set key B");
+
+    release_refresh.notify_one();
+
+    let err = call_task
+        .await
+        .expect("join call")
+        .expect_err("call_tool must fail closed when endpoint changes after gate");
+    assert!(
+        matches!(
+            err.code(),
+            ErrorCode::AuthRequired | ErrorCode::UpstreamError
+        ),
+        "unexpected error code: {:?}",
+        err.code()
+    );
+    assert!(
+        server_b.state.tool_calls.lock().unwrap().is_empty(),
+        "Service B must receive ZERO tool_calls from a pre-change gate evaluation"
+    );
+}
+
+#[tokio::test]
+async fn delete_connector_revokes_remotely_and_json_errors_never_echo_secrets() {
+    let server = MockOAuthMcpServer::start().await;
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0x77; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = KeyringGateway::new(provider, store, test_config()).expect("gateway");
+
+    // 1. Secret-redacting JSON payload parse errors: passing wrong field type alongside a secret
+    //    value MUST NOT echo the secret in WireResponse.error.message.
+    let secret_probe = "sk-live-do-not-echo-99999";
+    let bad_control = json!({
+        "version": 1,
+        "id": "bad-1",
+        "plane": "control",
+        "op": "connector.set_api_key",
+        "payload": {
+            "connectorId": 12345,
+            "apiKey": secret_probe
+        }
+    })
+    .to_string();
+    let resp = gw.dispatch_control_json(&bad_control).await;
+    assert!(!resp.ok);
+    let msg = resp.error.as_ref().expect("error").message.as_str();
+    assert!(
+        !msg.contains(secret_probe),
+        "JSON parse error leaked secret payload: {msg}"
+    );
+    assert!(
+        msg.contains("connector.set_api_key"),
+        "expected op name in sanitized error: {msg}"
+    );
+
+    // 2. delete_connector performs RFC 7009 remote revocation before deleting local record.
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "del-revoke".to_string(),
+        name: "Revoke On Delete".to_string(),
+        endpoint_url: server.mcp_url(),
+        auth_mode: AuthMode::OAuth21,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec!["read".to_string()],
+        static_client_id: None,
+    })
+    .expect("upsert");
+
+    let started = gw.start_oauth("del-revoke").await.expect("start oauth");
+    let cb_url = format!(
+        "{}?code=auth-code-001&state={}&iss={}",
+        started.redirect_uri,
+        started.state,
+        url::form_urlencoded::byte_serialize(server.base_url.as_bytes()).collect::<String>()
+    );
+    let _ = reqwest::get(&cb_url).await.expect("callback");
+    gw.wait_oauth_completion(&started.state)
+        .await
+        .expect("complete");
+
+    let del_outcome = gw
+        .delete_connector("del-revoke")
+        .await
+        .expect("delete with remote revoke");
+    assert!(del_outcome.deleted);
+    assert!(del_outcome.remote_revoked);
+    assert_eq!(server.state.revoke_calls.lock().unwrap().len(), 2);
+    assert!(gw.list_connectors().expect("list").is_empty());
 }

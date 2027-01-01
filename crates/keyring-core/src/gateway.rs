@@ -18,11 +18,11 @@
 //! - **Upstream callers:** `keyring-daemon`, `keyring-ffi`, and end-to-end integration tests.
 //! - **Downstream callees:** `vault`, `oauth`, `mcp`, `catalog`, `gate`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -47,11 +47,114 @@ use crate::protocol::{
 };
 use crate::vault::{CredentialMetadata, RootKeyProvider, SecretPayload, VaultManager, VaultStore};
 
-/// Maximum number of consumed one-time approval tokens retained in memory before clearing.
+/// Maximum number of issued-but-unused one-time approval tokens retained in memory.
 ///
-/// Rationale: Bounds per-process memory under long-lived desktop daemon sessions while covering
-/// thousands of interactive write approvals.
-const MAX_SPENT_APPROVAL_TOKENS: usize = 4096;
+/// Rationale: Bounds per-process memory under long-lived daemon sessions if callers repeatedly
+/// request approvals without consuming them. Evicting the oldest *unused* token expires stale
+/// unconsumed challenges and NEVER revives an already-consumed token.
+const MAX_PENDING_APPROVAL_TOKENS: usize = 4096;
+
+/// Result returned by [`KeyringGateway::delete_connector`] combining local removal with honest
+/// remote RFC 7009 revocation status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteConnectorResult {
+    /// Target connector identifier.
+    pub connector_id: String,
+    /// `true` if the connector existed and was deleted locally.
+    pub deleted: bool,
+    /// `true` if upstream RFC 7009 revocation succeeded prior to local deletion.
+    pub remote_revoked: bool,
+    /// Non-secret diagnostic explaining remote revocation outcome when `remote_revoked == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_note: Option<String>,
+}
+
+/// Bounded set of issued, not-yet-consumed one-time approval tokens.
+///
+/// Consuming a token removes it immediately, guaranteeing single-use enforcement with zero risk
+/// of reviving spent tokens under cache pressure.
+#[derive(Default)]
+struct PendingApprovalStore {
+    tokens: HashSet<String>,
+    fifo: VecDeque<String>,
+}
+
+impl PendingApprovalStore {
+    fn insert(&mut self, token: String) {
+        if self.tokens.insert(token.clone()) {
+            self.fifo.push_back(token);
+            while self.tokens.len() > MAX_PENDING_APPROVAL_TOKENS {
+                if let Some(oldest) = self.fifo.pop_front() {
+                    self.tokens.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn consume(&mut self, token: &str) -> bool {
+        let removed = self.tokens.remove(token);
+        if removed && self.fifo.len() > self.tokens.len().saturating_mul(2).max(64) {
+            self.fifo.retain(|t| self.tokens.contains(t));
+        }
+        removed
+    }
+}
+
+/// Exhaustive set of Host Control Plane RPC operations (single source of truth; no duplicate
+/// string allowlist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlPlaneOp {
+    VaultStatus,
+    ConnectorList,
+    ConnectorUpsert,
+    ConnectorDelete,
+    ConnectorSetPolicy,
+    ConnectorSetApiKey,
+    ConnectorStartOAuth,
+    ConnectorCompleteOAuthCallback,
+    ConnectorRevoke,
+    ConnectorSyncCatalog,
+    ApprovalIssue,
+}
+
+impl ControlPlaneOp {
+    fn parse(op: &str) -> Option<Self> {
+        match op {
+            "vault.status" => Some(Self::VaultStatus),
+            "connector.list" => Some(Self::ConnectorList),
+            "connector.upsert" => Some(Self::ConnectorUpsert),
+            "connector.delete" => Some(Self::ConnectorDelete),
+            "connector.set_policy" => Some(Self::ConnectorSetPolicy),
+            "connector.set_api_key" => Some(Self::ConnectorSetApiKey),
+            "connector.start_oauth" => Some(Self::ConnectorStartOAuth),
+            "connector.complete_oauth_callback" => Some(Self::ConnectorCompleteOAuthCallback),
+            "connector.revoke" => Some(Self::ConnectorRevoke),
+            "connector.sync_catalog" => Some(Self::ConnectorSyncCatalog),
+            "approval.issue" => Some(Self::ApprovalIssue),
+            _ => None,
+        }
+    }
+}
+
+/// Exhaustive set of Agent Data Plane RPC operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataPlaneOp {
+    ExternalMcpSearch,
+    ExternalMcpCall,
+}
+
+impl DataPlaneOp {
+    fn parse(op: &str) -> Option<Self> {
+        match op {
+            "external_mcp.search" => Some(Self::ExternalMcpSearch),
+            "external_mcp.call" => Some(Self::ExternalMcpCall),
+            _ => None,
+        }
+    }
+}
 
 /// Validates wire protocol version equality against [`crate::KEYRING_PROTOCOL_VERSION`].
 pub fn validate_wire_version(req: &WireRequest) -> KeyringResult<()> {
@@ -184,7 +287,7 @@ pub struct KeyringGateway {
     refresher: Arc<SingleFlightRefresher>,
     approval_signer: ApprovalTokenSigner,
     pending_oauth: Arc<StdMutex<HashMap<String, PendingOAuthEntry>>>,
-    spent_approvals: Arc<StdMutex<HashSet<String>>>,
+    pending_approvals: Arc<StdMutex<PendingApprovalStore>>,
 }
 
 impl std::fmt::Debug for KeyringGateway {
@@ -215,7 +318,7 @@ impl KeyringGateway {
             refresher: Arc::new(SingleFlightRefresher::new()),
             approval_signer: ApprovalTokenSigner::new(),
             pending_oauth: Arc::new(StdMutex::new(HashMap::new())),
-            spent_approvals: Arc::new(StdMutex::new(HashSet::new())),
+            pending_approvals: Arc::new(StdMutex::new(PendingApprovalStore::default())),
         })
     }
 
@@ -231,8 +334,15 @@ impl KeyringGateway {
 
     /// Issues an HMAC-authenticated one-time approval token bound to `binding_digest` (Host
     /// Control Plane only, invoked after the user approves an `ApprovalChallenge` card).
+    ///
+    /// Registers the token in the bounded pending-approval store so it can be consumed at most
+    /// once and can never be revived after consumption.
     pub fn issue_approval_token(&self, binding_digest: &str) -> String {
-        self.approval_signer.issue_approval_token(binding_digest)
+        let token = self.approval_signer.issue_approval_token(binding_digest);
+        if let Ok(mut pending) = self.pending_approvals.lock() {
+            pending.insert(token.clone());
+        }
+        token
     }
 
     // -------------------------------------------------------------------------
@@ -258,9 +368,35 @@ impl KeyringGateway {
         self.vault.upsert_connector(req)
     }
 
-    /// Deletes a connector along with its local ciphertext and cached tool catalog.
-    pub fn delete_connector(&self, connector_id: &str) -> KeyringResult<bool> {
-        self.vault.delete_connector(connector_id)
+    /// Deletes a connector after first attempting RFC 7009 remote token revocation (and atomic
+    /// local credential destruction), reporting remote revocation honestly in
+    /// [`DeleteConnectorResult`].
+    pub async fn delete_connector(
+        &self,
+        connector_id: &str,
+    ) -> KeyringResult<DeleteConnectorResult> {
+        match self.vault.get_connector(connector_id) {
+            Ok(_) => {}
+            Err(KeyringError::ConnectorNotFound(_)) => {
+                return Ok(DeleteConnectorResult {
+                    connector_id: connector_id.to_string(),
+                    deleted: false,
+                    remote_revoked: false,
+                    remote_note: None,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+
+        let revoke_outcome = self.revoke_connector(connector_id).await?;
+        let deleted = self.vault.delete_connector(connector_id)?;
+
+        Ok(DeleteConnectorResult {
+            connector_id: connector_id.to_string(),
+            deleted,
+            remote_revoked: revoke_outcome.remote_revoked,
+            remote_note: revoke_outcome.remote_note,
+        })
     }
 
     /// Updates a connector's two-tier permission policy (`standard` or `read_only`).
@@ -579,9 +715,12 @@ impl KeyringGateway {
     }
 
     /// Synchronizes a connector's tool catalog from upstream `tools/list` (with on-demand OAuth
-    /// single-flight refresh and single 401 retry) and updates the local non-secret cache.
+    /// single-flight refresh and single 401 retry) and atomically updates the local non-secret
+    /// cache ONLY if `credential_epoch` inside `.vault.lock` still matches the epoch captured
+    /// before the upstream request.
     pub async fn sync_catalog(&self, connector_id: &str) -> KeyringResult<Vec<ToolDescriptor>> {
         let (auth_header, cfg, oauth_token_ctx) = self.resolve_auth_header(connector_id).await?;
+        let sync_epoch = cfg.credential_epoch;
 
         let tools = match self
             .mcp_client
@@ -615,7 +754,7 @@ impl KeyringGateway {
         };
 
         self.vault
-            .save_connector_tools(connector_id, tools.clone())?;
+            .save_connector_tools_if_epoch(connector_id, sync_epoch, tools.clone())?;
         Ok(tools)
     }
 
@@ -647,18 +786,19 @@ impl KeyringGateway {
     }
 
     /// Executes an external MCP tool on the Agent Data Plane:
-    /// 1. Looks up tool metadata (auto-syncing the connector catalog once if empty).
+    /// 1. Atomically reads connector config + cached tool metadata (auto-syncing once if empty and
+    ///    re-reading atomically so policy, `gate_epoch`, and descriptor belong to the same epoch).
     /// 2. Evaluates the two-tier permission gate BEFORE touching credentials or upstream MCP.
-    /// 3. Resolves last-hop auth (with on-demand single-flight OAuth refresh if expiring).
+    /// 3. Resolves last-hop auth (with on-demand single-flight OAuth refresh if expiring) and
+    ///    verifies `exec_cfg.credential_epoch == gate_epoch` before sending any upstream request.
     /// 4. Calls upstream Streamable HTTP MCP and replays exactly once on 401 after refresh.
     pub async fn call_tool(&self, req: &CallToolRequest) -> KeyringResult<CallToolOutcome> {
-        let record = self.vault.get_connector(&req.connector_id)?;
-        let policy = record.config.policy;
-
-        // 1. Resolve tool descriptor (needed for `annotations.readOnlyHint` gate evaluation).
-        let tool = self
-            .resolve_tool_descriptor(&req.connector_id, &req.tool_name)
+        // 1. Resolve authoritative (config, tool) from the same credential epoch.
+        let (gate_cfg, tool) = self
+            .resolve_connector_and_tool(&req.connector_id, &req.tool_name)
             .await?;
+        let gate_epoch = gate_cfg.credential_epoch;
+        let policy = gate_cfg.policy;
 
         // 2. Enforce two-tier permission gate BEFORE unsealing credentials or calling upstream.
         match evaluate_tool_call(
@@ -683,9 +823,16 @@ impl KeyringGateway {
             }
         }
 
-        // 3. Resolve last-hop authentication header (on-demand refresh if expiring).
+        // 3. Resolve last-hop authentication header (on-demand refresh if expiring) and assert
+        //    that the connector did not change epoch between gate evaluation and execution.
         let (auth_header, cfg, oauth_token_ctx) =
             self.resolve_auth_header(&req.connector_id).await?;
+        if cfg.credential_epoch != gate_epoch {
+            return Err(KeyringError::Upstream(format!(
+                "connector '{}' changed between permission gate (epoch {gate_epoch}) and execution (epoch {}); retry request",
+                req.connector_id, cfg.credential_epoch
+            )));
+        }
 
         // 4. Last-hop upstream Streamable HTTP call with single 401 refresh replay.
         let outcome = match self
@@ -753,10 +900,13 @@ impl KeyringGateway {
     pub async fn dispatch_control_json(&self, raw_json: &str) -> WireResponse {
         let req: WireRequest = match serde_json::from_str(raw_json) {
             Ok(r) => r,
-            Err(err) => {
+            Err(_) => {
                 return WireResponse::err(
                     None,
-                    &KeyringError::InvalidRequest(format!("invalid control JSON request: {err}")),
+                    &KeyringError::InvalidRequest(
+                        "invalid control JSON request: malformed JSON or wire schema mismatch"
+                            .to_string(),
+                    ),
                 );
             }
         };
@@ -775,10 +925,13 @@ impl KeyringGateway {
     pub async fn dispatch_data_json(&self, raw_json: &str) -> WireResponse {
         let req: WireRequest = match serde_json::from_str(raw_json) {
             Ok(r) => r,
-            Err(err) => {
+            Err(_) => {
                 return WireResponse::err(
                     None,
-                    &KeyringError::InvalidRequest(format!("invalid data JSON request: {err}")),
+                    &KeyringError::InvalidRequest(
+                        "invalid data JSON request: malformed JSON or wire schema mismatch"
+                            .to_string(),
+                    ),
                 );
             }
         };
@@ -794,66 +947,73 @@ impl KeyringGateway {
     }
 
     async fn dispatch_control_op(&self, op: &str, payload: Value) -> KeyringResult<Value> {
-        match op {
-            "vault.status" => to_json(self.vault_status()?),
-            "connector.list" => to_json(json!({ "connectors": self.list_connectors()? })),
-            "connector.upsert" => {
-                let req: UpsertConnectorRequest = from_json(payload)?;
+        let Some(parsed) = ControlPlaneOp::parse(op) else {
+            return Err(KeyringError::InvalidRequest(format!(
+                "unknown control plane op '{op}'"
+            )));
+        };
+
+        match parsed {
+            ControlPlaneOp::VaultStatus => to_json(self.vault_status()?),
+            ControlPlaneOp::ConnectorList => {
+                to_json(json!({ "connectors": self.list_connectors()? }))
+            }
+            ControlPlaneOp::ConnectorUpsert => {
+                let req: UpsertConnectorRequest = from_json(op, payload)?;
                 to_json(self.upsert_connector(req)?)
             }
-            "connector.delete" => {
+            ControlPlaneOp::ConnectorDelete => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct DeletePayload {
                     connector_id: String,
                 }
-                let req: DeletePayload = from_json(payload)?;
-                let deleted = self.delete_connector(&req.connector_id)?;
-                Ok(json!({ "connectorId": req.connector_id, "deleted": deleted }))
+                let req: DeletePayload = from_json(op, payload)?;
+                to_json(self.delete_connector(&req.connector_id).await?)
             }
-            "connector.set_policy" => {
+            ControlPlaneOp::ConnectorSetPolicy => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct SetPolicyPayload {
                     connector_id: String,
                     policy: PermissionPolicy,
                 }
-                let req: SetPolicyPayload = from_json(payload)?;
+                let req: SetPolicyPayload = from_json(op, payload)?;
                 to_json(self.set_policy(&req.connector_id, req.policy)?)
             }
-            "connector.set_api_key" => {
-                let req: SetApiKeyRequest = from_json(payload)?;
+            ControlPlaneOp::ConnectorSetApiKey => {
+                let req: SetApiKeyRequest = from_json(op, payload)?;
                 to_json(self.set_api_key(req)?)
             }
-            "connector.start_oauth" => {
+            ControlPlaneOp::ConnectorStartOAuth => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct StartOAuthPayload {
                     connector_id: String,
                 }
-                let req: StartOAuthPayload = from_json(payload)?;
+                let req: StartOAuthPayload = from_json(op, payload)?;
                 to_json(self.start_oauth(&req.connector_id).await?)
             }
-            "connector.complete_oauth_callback" => {
-                let req: CompleteOAuthCallbackRequest = from_json(payload)?;
+            ControlPlaneOp::ConnectorCompleteOAuthCallback => {
+                let req: CompleteOAuthCallbackRequest = from_json(op, payload)?;
                 to_json(self.complete_oauth_callback(req).await?)
             }
-            "connector.revoke" => {
+            ControlPlaneOp::ConnectorRevoke => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct RevokePayload {
                     connector_id: String,
                 }
-                let req: RevokePayload = from_json(payload)?;
+                let req: RevokePayload = from_json(op, payload)?;
                 to_json(self.revoke_connector(&req.connector_id).await?)
             }
-            "connector.sync_catalog" => {
+            ControlPlaneOp::ConnectorSyncCatalog => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct SyncPayload {
                     connector_id: String,
                 }
-                let req: SyncPayload = from_json(payload)?;
+                let req: SyncPayload = from_json(op, payload)?;
                 let tools = self.sync_catalog(&req.connector_id).await?;
                 Ok(json!({
                     "connectorId": req.connector_id,
@@ -861,13 +1021,13 @@ impl KeyringGateway {
                     "tools": tools,
                 }))
             }
-            "approval.issue" => {
+            ControlPlaneOp::ApprovalIssue => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct IssueApprovalPayload {
                     binding_digest: String,
                 }
-                let req: IssueApprovalPayload = from_json(payload)?;
+                let req: IssueApprovalPayload = from_json(op, payload)?;
                 if req.binding_digest.trim().is_empty() {
                     return Err(KeyringError::InvalidRequest(
                         "binding_digest must not be empty".to_string(),
@@ -876,27 +1036,24 @@ impl KeyringGateway {
                 let token = self.issue_approval_token(&req.binding_digest);
                 Ok(json!({ "approvalToken": token }))
             }
-            other => Err(KeyringError::InvalidRequest(format!(
-                "unknown control plane op '{other}'"
-            ))),
         }
     }
 
     async fn dispatch_data_op(&self, op: &str, payload: Value) -> KeyringResult<Value> {
-        match op {
-            "external_mcp.search" => {
-                let req: SearchToolsRequest = from_json(payload)?;
+        match DataPlaneOp::parse(op) {
+            Some(DataPlaneOp::ExternalMcpSearch) => {
+                let req: SearchToolsRequest = from_json(op, payload)?;
                 to_json(self.search_tools(&req)?)
             }
-            "external_mcp.call" => {
-                let req: CallToolRequest = from_json(payload)?;
+            Some(DataPlaneOp::ExternalMcpCall) => {
+                let req: CallToolRequest = from_json(op, payload)?;
                 to_json(self.call_tool(&req).await?)
             }
-            other if is_control_plane_op(other) => Err(KeyringError::PlaneForbidden(format!(
-                "operation '{other}' is restricted to the Host Control Plane"
-            ))),
-            other => Err(KeyringError::InvalidRequest(format!(
-                "unknown data plane op '{other}'"
+            None if ControlPlaneOp::parse(op).is_some() => Err(KeyringError::PlaneForbidden(
+                format!("operation '{op}' is restricted to the Host Control Plane"),
+            )),
+            None => Err(KeyringError::InvalidRequest(format!(
+                "unknown data plane op '{op}'"
             ))),
         }
     }
@@ -905,28 +1062,26 @@ impl KeyringGateway {
     // Internal credential, refresh, catalog & approval helpers
     // -------------------------------------------------------------------------
 
-    async fn resolve_tool_descriptor(
+    async fn resolve_connector_and_tool(
         &self,
         connector_id: &str,
         tool_name: &str,
-    ) -> KeyringResult<ToolDescriptor> {
-        let cache = self.vault.load_catalog_cache()?;
-        if let Some(tools) = cache.tools_by_connector.get(connector_id) {
-            if let Some(found) = tools.iter().find(|t| t.name == tool_name) {
-                return Ok(found.clone());
-            }
+    ) -> KeyringResult<(ConnectorConfig, ToolDescriptor)> {
+        let (cfg, maybe_tool, has_any_cached) =
+            self.vault.get_connector_and_tool(connector_id, tool_name)?;
+        if let Some(found) = maybe_tool {
+            return Ok((cfg, found));
         }
 
-        // If this connector has no cached catalog yet, perform a single on-demand sync so we can
-        // inspect authoritative `annotations.readOnlyHint` before evaluating the gate.
-        let has_any_cached = cache
-            .tools_by_connector
-            .get(connector_id)
-            .is_some_and(|v| !v.is_empty());
+        // If this connector has no cached catalog yet, perform a single on-demand sync and then
+        // atomically re-read `(config, tool)` under `.vault.lock` so the permission gate evaluates
+        // policy + descriptor from the exact same epoch.
         if !has_any_cached {
-            let synced = self.sync_catalog(connector_id).await?;
-            if let Some(found) = synced.into_iter().find(|t| t.name == tool_name) {
-                return Ok(found);
+            self.sync_catalog(connector_id).await?;
+            let (synced_cfg, synced_tool, _) =
+                self.vault.get_connector_and_tool(connector_id, tool_name)?;
+            if let Some(found) = synced_tool {
+                return Ok((synced_cfg, found));
             }
         }
 
@@ -1107,20 +1262,17 @@ impl KeyringGateway {
     }
 
     fn consume_approval_token(&self, token: &str) -> KeyringResult<()> {
-        let mut spent = self
-            .spent_approvals
+        let mut pending = self
+            .pending_approvals
             .lock()
-            .map_err(|_| KeyringError::InvalidRequest("approval replay set poisoned".into()))?;
+            .map_err(|_| KeyringError::InvalidRequest("approval token store poisoned".into()))?;
         let trimmed = token.trim();
-        if spent.contains(trimmed) {
+        if !pending.consume(trimmed) {
             return Err(KeyringError::InvalidRequest(
-                "approval_token has already been consumed; request a fresh approval".to_string(),
+                "approval_token has already been consumed or expired; request a fresh approval"
+                    .to_string(),
             ));
         }
-        if spent.len() >= MAX_SPENT_APPROVAL_TOKENS {
-            spent.clear();
-        }
-        spent.insert(trimmed.to_string());
         Ok(())
     }
 }
@@ -1199,29 +1351,16 @@ fn build_api_key_header(cfg: &ConnectorConfig, api_key: &str) -> AuthHeader {
     AuthHeader::custom(header_name, format!("{prefix}{api_key}"))
 }
 
-fn is_control_plane_op(op: &str) -> bool {
-    matches!(
-        op,
-        "vault.status"
-            | "connector.list"
-            | "connector.upsert"
-            | "connector.delete"
-            | "connector.set_policy"
-            | "connector.set_api_key"
-            | "connector.start_oauth"
-            | "connector.complete_oauth_callback"
-            | "connector.revoke"
-            | "connector.sync_catalog"
-            | "approval.issue"
-    )
-}
-
-fn from_json<T: for<'de> Deserialize<'de>>(value: Value) -> KeyringResult<T> {
-    serde_json::from_value(value)
-        .map_err(|err| KeyringError::InvalidRequest(format!("invalid operation payload: {err}")))
+fn from_json<T: for<'de> Deserialize<'de>>(op: &str, value: Value) -> KeyringResult<T> {
+    serde_json::from_value(value).map_err(|_| {
+        KeyringError::InvalidRequest(format!(
+            "invalid payload for operation '{op}': schema or field type mismatch"
+        ))
+    })
 }
 
 fn to_json<T: serde::Serialize>(value: T) -> KeyringResult<Value> {
-    serde_json::to_value(value)
-        .map_err(|err| KeyringError::InvalidRequest(format!("failed to serialize response: {err}")))
+    serde_json::to_value(value).map_err(|_| {
+        KeyringError::InvalidRequest("failed to serialize gateway response".to_string())
+    })
 }

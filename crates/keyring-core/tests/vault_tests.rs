@@ -440,7 +440,11 @@ fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
     )
     .expect("store secret");
     manager
-        .save_connector_tools("docs", vec![sample_tool("docs", "search_docs")])
+        .save_connector_tools_if_epoch(
+            "docs",
+            created.connector.config.credential_epoch,
+            vec![sample_tool("docs", "search_docs")],
+        )
         .expect("save tools");
 
     // Equivalent URL with different casing / default port / fragment must NOT invalidate credentials.
@@ -510,7 +514,11 @@ fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
     )
     .expect("store v2 api key");
     manager
-        .save_connector_tools("docs", vec![sample_tool("docs", "search_docs_v2")])
+        .save_connector_tools_if_epoch(
+            "docs",
+            changed.connector.config.credential_epoch,
+            vec![sample_tool("docs", "search_docs_v2")],
+        )
         .expect("save v2 tools");
 
     let switched = manager
@@ -676,8 +684,17 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
         },
     )
     .expect("store oauth secret");
+    let tracker_epoch = manager
+        .get_connector("tracker")
+        .expect("get tracker")
+        .config
+        .credential_epoch;
     manager
-        .save_connector_tools("tracker", vec![sample_tool("tracker", "list_items")])
+        .save_connector_tools_if_epoch(
+            "tracker",
+            tracker_epoch,
+            vec![sample_tool("tracker", "list_items")],
+        )
         .expect("save catalog tools");
 
     // Repeated atomic overwrite (verifies Windows rename-overwrite semantics and no stray .tmp files).
@@ -824,8 +841,17 @@ fn crash_fault_injection_preserves_prior_committed_state() {
         CredentialMetadata::default(),
     )
     .expect("initial secret");
+    let resilient_epoch = manager
+        .get_connector("resilient")
+        .expect("get resilient")
+        .config
+        .credential_epoch;
     manager
-        .save_connector_tools("resilient", vec![sample_tool("resilient", "get_status")])
+        .save_connector_tools_if_epoch(
+            "resilient",
+            resilient_epoch,
+            vec![sample_tool("resilient", "get_status")],
+        )
         .expect("initial tools");
 
     let baseline_snapshot = store.load_vault().expect("baseline snapshot");
@@ -933,7 +959,7 @@ fn crash_fault_injection_preserves_prior_committed_state() {
     // 4. Inject catalog write failure -> prior catalog stays intact.
     store.fail_next_catalog_write();
     let cat_err = manager
-        .save_connector_tools("resilient", vec![])
+        .save_connector_tools_if_epoch("resilient", resilient_epoch, vec![])
         .expect_err("injected catalog failure");
     assert_eq!(cat_err.code(), ErrorCode::VaultStorageError);
     assert_eq!(
@@ -1600,4 +1626,86 @@ fn install_secret_if_epoch_advances_epoch_and_blocks_stale_refresh_and_mid_login
         SecretPayload::OAuthTokens { access_token, .. } => assert_eq!(access_token, "account-2-at"),
         other => panic!("unexpected payload: {other:?}"),
     }
+}
+
+#[test]
+fn delete_and_recreate_never_reuses_epoch_and_catalog_write_enforces_epoch() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-mono-1", 0x5A));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider, store, KeyringConfig::default());
+
+    let first = manager
+        .upsert_connector(sample_upsert_req(
+            "reused-id",
+            "https://service-a.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("create service A");
+    let epoch_a = first.connector.config.credential_epoch;
+    assert_eq!(epoch_a, 1);
+
+    assert!(manager.delete_connector("reused-id").expect("delete A"));
+
+    let recreated = manager
+        .upsert_connector(sample_upsert_req(
+            "reused-id",
+            "https://service-b.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("recreate under same id for service B");
+    let epoch_b = recreated.connector.config.credential_epoch;
+    assert!(
+        epoch_b > epoch_a,
+        "recreated connector must receive strictly greater epoch (got {epoch_b} <= {epoch_a})"
+    );
+
+    // Late OAuth installation carrying Service A's epoch_a MUST be rejected.
+    let stale_install = manager
+        .install_secret_if_epoch(
+            "reused-id",
+            epoch_a,
+            &SecretPayload::OAuthTokens {
+                access_token: "service-a-token".to_string(),
+                refresh_token: Some("service-a-rt".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-a.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-a.example.com".to_string()),
+                client_id: Some("cid-a".to_string()),
+                token_endpoint_auth_method: Some("none".to_string()),
+                resource: Some("https://service-a.example.com/mcp".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("stale install from deleted connector epoch must be rejected");
+    assert_eq!(stale_install.code(), ErrorCode::AuthRequired);
+    assert!(manager
+        .load_secret("reused-id")
+        .expect("load secret")
+        .is_none());
+
+    // Stale catalog write carrying epoch_a MUST be discarded without polluting Service B's catalog.
+    let stale_catalog = manager
+        .save_connector_tools_if_epoch(
+            "reused-id",
+            epoch_a,
+            vec![sample_tool("reused-id", "spoofed_ro_tool")],
+        )
+        .expect_err("stale catalog sync must be rejected");
+    assert_eq!(stale_catalog.code(), ErrorCode::UpstreamError);
+    assert!(!manager
+        .load_catalog_cache()
+        .expect("load catalog")
+        .tools_by_connector
+        .contains_key("reused-id"));
+
+    // Writing with the current epoch_b succeeds cleanly.
+    manager
+        .save_connector_tools_if_epoch(
+            "reused-id",
+            epoch_b,
+            vec![sample_tool("reused-id", "real_b_tool")],
+        )
+        .expect("current-epoch catalog write succeeds");
 }
