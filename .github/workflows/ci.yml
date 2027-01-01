@@ -147,19 +147,26 @@ jobs:
             exit 1
           fi
           TOOLCHAIN_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          LINKER="$(find "$TOOLCHAIN_BIN" -maxdepth 1 -name 'aarch64-linux-android*-clang' | sort -V | tail -n 1)"
-          if [[ -z "$LINKER" || ! -x "$LINKER" ]]; then
-            echo "ERROR: No aarch64-linux-android*-clang linker found under $TOOLCHAIN_BIN" >&2
+          LINKER="$TOOLCHAIN_BIN/aarch64-linux-android28-clang"
+          if [[ ! -x "$LINKER" ]]; then
+            LINKER="$(find "$TOOLCHAIN_BIN" -maxdepth 1 -name 'aarch64-linux-android*-clang' | sort -V | head -n 1)"
+          fi
+          AR_BIN="$TOOLCHAIN_BIN/llvm-ar"
+          if [[ -z "$LINKER" || ! -x "$LINKER" || ! -x "$AR_BIN" ]]; then
+            echo "ERROR: Android NDK clang/llvm-ar not found under $TOOLCHAIN_BIN" >&2
             exit 1
           fi
           echo "KEYRING_ANDROID_LINKER=$LINKER" >> "$GITHUB_ENV"
+          echo "KEYRING_ANDROID_AR=$AR_BIN" >> "$GITHUB_ENV"
           echo "Using Android NDK linker: $LINKER"
 
       - name: Build Android ARM64 libkeyring_ffi.so (16 KB aligned)
         shell: bash
         run: |
           set -euo pipefail
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$KEYRING_ANDROID_LINKER" \
+          CC_aarch64_linux_android="$KEYRING_ANDROID_LINKER" \
+            AR_aarch64_linux_android="$KEYRING_ANDROID_AR" \
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$KEYRING_ANDROID_LINKER" \
             RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
             cargo build --release --target aarch64-linux-android -p keyring-ffi
 
