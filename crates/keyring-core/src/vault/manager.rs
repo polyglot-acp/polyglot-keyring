@@ -755,16 +755,31 @@ fn build_connector_summary(
     }
 }
 
+/// Single-owner vault lockfile shared across `keyring-daemon`, credential-mutating CLI commands,
+/// and embedded `keyring-ffi` handles so at most one active owner can refresh or mutate a vault
+/// directory at any time.
+pub const VAULT_OWNER_LOCK_FILE_NAME: &str = ".daemon.lock";
+
 /// Non-blocking cross-process exclusive file lock guard (`fs2::FileExt::try_lock_exclusive`).
 ///
-/// Used by `keyring-daemon` to guarantee at most one active daemon owns a vault directory
-/// (`.daemon.lock`), preventing dual processes from racing on rotating OAuth refresh tokens.
+/// Shared across `keyring-daemon`, credential-mutating CLI commands, and embedded `keyring-ffi`
+/// handles to guarantee at most one active owner per vault directory, preventing concurrent
+/// refresh token rotation races that would otherwise trigger `invalid_grant` / `needs_reauth`.
 #[derive(Debug)]
 pub struct ExclusiveFileLock {
     file: File,
 }
 
 impl ExclusiveFileLock {
+    /// Attempts to acquire the canonical single-owner vault lock (`<vault_dir>/.daemon.lock`).
+    ///
+    /// Returns `Ok(Some(lock))` when acquired, `Ok(None)` when another daemon, CLI command, or
+    /// embedded FFI handle already owns `vault_dir`, or `Err(KeyringError::VaultStorage)` on I/O
+    /// failures.
+    pub fn try_acquire_vault_owner(vault_dir: &Path) -> KeyringResult<Option<Self>> {
+        Self::try_acquire(&vault_dir.join(VAULT_OWNER_LOCK_FILE_NAME))
+    }
+
     /// Attempts to acquire an OS-enforced non-blocking exclusive lock on `path`.
     ///
     /// Returns `Ok(Some(lock))` when acquired, `Ok(None)` when another process/handle already

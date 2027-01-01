@@ -17,17 +17,16 @@ use keyring_core::protocol::{
     AuthMode, CallToolRequest, CallerContext, PermissionPolicy, SearchToolsRequest,
     SetApiKeyRequest, UpsertConnectorRequest,
 };
-use keyring_core::vault::manager::ExclusiveFileLock;
-use keyring_core::vault::{AtomicFileVaultStore, VaultStore};
+use keyring_core::vault::{
+    AtomicFileVaultStore, ExclusiveFileLock, VaultStore, VAULT_OWNER_LOCK_FILE_NAME,
+};
 use keyring_core::KEYRING_PROTOCOL_VERSION;
 use keyring_platform::{default_platform_provider, DEFAULT_SERVICE_NAMESPACE};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tracing::warn;
 
-use crate::server::{
-    run_daemon_until_shutdown, start_daemon, DaemonServeOptions, DAEMON_LOCK_FILE_NAME,
-};
+use crate::server::{run_daemon_until_shutdown, start_daemon, DaemonServeOptions};
 
 /// Top-level `polyglot-keyring` CLI arguments.
 #[derive(Debug, Parser)]
@@ -449,14 +448,14 @@ fn command_requires_daemon_lock(command: &CliCommand) -> bool {
 }
 
 fn acquire_cli_daemon_lock(data_dir: &Path) -> Result<ExclusiveFileLock, String> {
-    let lock_path = data_dir.join(DAEMON_LOCK_FILE_NAME);
-    ExclusiveFileLock::try_acquire(&lock_path)
-        .map_err(|err| format!("failed to acquire daemon lock '{}': {err}", lock_path.display()))?
+    let lock_path = data_dir.join(VAULT_OWNER_LOCK_FILE_NAME);
+    ExclusiveFileLock::try_acquire_vault_owner(data_dir)
+        .map_err(|err| format!("failed to acquire vault owner lock '{}': {err}", lock_path.display()))?
         .ok_or_else(|| {
             format!(
-                "polyglot-keyring daemon is currently running for '{}' (holds '{}'); stop the daemon or route requests through its UDS socket instead of mutating or refreshing credentials directly",
+                "another polyglot-keyring owner (daemon or embedded handle) currently holds '{}' for '{}'; stop it or route requests through its UDS socket instead of mutating or refreshing credentials directly",
+                VAULT_OWNER_LOCK_FILE_NAME,
                 data_dir.display(),
-                DAEMON_LOCK_FILE_NAME
             )
         })
 }

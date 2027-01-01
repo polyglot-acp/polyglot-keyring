@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keyring_core::gateway::KeyringGateway;
-use keyring_core::vault::manager::ExclusiveFileLock;
+use keyring_core::vault::{ExclusiveFileLock, VAULT_OWNER_LOCK_FILE_NAME};
 use tokio::sync::{oneshot, watch};
 
 use crate::http::LoopbackHttpHandle;
 use crate::uds::{PlaneBinding, UdsServerHandle};
 
-/// Exclusive single-instance daemon lockfile inside the vault/data directory.
-pub const DAEMON_LOCK_FILE_NAME: &str = ".daemon.lock";
+/// Exclusive single-owner vault lockfile inside the vault/data directory (defined in `keyring-core`).
+pub const DAEMON_LOCK_FILE_NAME: &str = VAULT_OWNER_LOCK_FILE_NAME;
 
 /// Fixed Control Plane UDS socket filename inside `<data-dir>`.
 pub const DEFAULT_CONTROL_SOCKET_NAME: &str = "keyring-control.sock";
@@ -137,13 +137,13 @@ pub async fn start_daemon(
         )
     })?;
 
-    // 1. Acquire exclusive single-instance `.daemon.lock` FIRST (fail-closed if contended).
-    let lock_path = opts.data_dir.join(DAEMON_LOCK_FILE_NAME);
-    let daemon_lock = ExclusiveFileLock::try_acquire(&lock_path)
+    // 1. Acquire exclusive single-owner vault lock FIRST (fail-closed if contended).
+    let lock_path = opts.data_dir.join(VAULT_OWNER_LOCK_FILE_NAME);
+    let daemon_lock = ExclusiveFileLock::try_acquire_vault_owner(&opts.data_dir)
         .map_err(|err| format!("failed to acquire daemon lock '{}': {err}", lock_path.display()))?
         .ok_or_else(|| {
             format!(
-                "another polyglot-keyring daemon instance already holds '{}'; refusing to start duplicate instance",
+                "another polyglot-keyring owner already holds '{}'; refusing to start duplicate instance",
                 lock_path.display()
             )
         })?;
