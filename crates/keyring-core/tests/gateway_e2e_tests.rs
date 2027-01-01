@@ -11,7 +11,8 @@
 //! - Mid-login endpoint URL change rejection (`install_secret_if_epoch`).
 //! - Strict Control Plane vs Data Plane wire isolation (`ErrorCode::PlaneForbidden`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,14 +21,18 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use keyring_core::config::KeyringConfig;
 use keyring_core::error::ErrorCode;
-use keyring_core::gateway::KeyringGateway;
+use keyring_core::gateway::{
+    ControlPlaneOp, DataPlaneOp, KeyringGateway, OAuthFlowStatus, OAuthStatusResult,
+};
 use keyring_core::protocol::{
     AuthMode, AuthStatus, CallToolOutcome, CallToolRequest, CallerContext, PermissionPolicy,
     RpcPlane, SearchToolsRequest, SecurityLevel, SetApiKeyRequest, UpsertConnectorRequest,
     WireRequest,
 };
 use keyring_core::vault::{
-    AtomicFileVaultStore, LoadedMasterKey, RootKeyProvider, VaultStore, WrappedKeySlot,
+    build_envelope_aad, seal_secret, AtomicFileVaultStore, CatalogCacheSnapshot,
+    CredentialMetadata, LoadedMasterKey, RootKeyProvider, SecretPayload, VaultLockGuard,
+    VaultSnapshot, VaultStore, WrappedKekRecord, WrappedKeySlot, ENVELOPE_ALG_AES_256_GCM,
 };
 use serde_json::{json, Map, Value};
 use tempfile::tempdir;
@@ -85,6 +90,8 @@ struct MockServerState {
     pause_tools_list: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     /// Optional pair `(entered_notify, release_notify)` to deterministically pause refresh `/token`.
     pause_refresh: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Optional pair `(entered_notify, release_notify)` to deterministically pause `/revoke`.
+    pause_revoke: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     /// Optional `expires_in` override for initial `authorization_code` grant.
     initial_expires_in: Mutex<Option<i64>>,
 }
@@ -305,6 +312,11 @@ async fn handle_http_conn(mut stream: TcpStream, base_url: String, state: Arc<Mo
             }
         }
         ("POST", "/revoke") => {
+            let pause = state.pause_revoke.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                entered.notify_one();
+                release.notified().await;
+            }
             let form: HashMap<String, String> = form_urlencoded::parse(body)
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
@@ -1160,4 +1172,546 @@ async fn delete_connector_revokes_remotely_and_json_errors_never_echo_secrets() 
     assert!(del_outcome.remote_revoked);
     assert_eq!(server.state.revoke_calls.lock().unwrap().len(), 2);
     assert!(gw.list_connectors().expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn delete_connector_aborts_when_reconfigured_during_revoke() {
+    let server_a = MockOAuthMcpServer::start().await;
+    let entered_revoke = Arc::new(Notify::new());
+    let release_revoke = Arc::new(Notify::new());
+
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0x88; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = Arc::new(KeyringGateway::new(provider, store, test_config()).expect("gateway"));
+
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "del-race".to_string(),
+        name: "Service A".to_string(),
+        endpoint_url: server_a.mcp_url(),
+        auth_mode: AuthMode::OAuth21,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec!["read".to_string()],
+        static_client_id: None,
+    })
+    .expect("upsert A");
+
+    let started = gw.start_oauth("del-race").await.expect("start oauth");
+    let cb_url = format!(
+        "{}?code=auth-code-001&state={}&iss={}",
+        started.redirect_uri,
+        started.state,
+        url::form_urlencoded::byte_serialize(server_a.base_url.as_bytes()).collect::<String>()
+    );
+    let _ = reqwest::get(&cb_url).await.expect("callback");
+    gw.wait_oauth_completion(&started.state)
+        .await
+        .expect("complete oauth");
+
+    // Deterministically pause `/revoke` while delete_connector is in flight.
+    *server_a.state.pause_revoke.lock().unwrap() =
+        Some((Arc::clone(&entered_revoke), Arc::clone(&release_revoke)));
+
+    let gw_del = Arc::clone(&gw);
+    let del_task = tokio::spawn(async move { gw_del.delete_connector("del-race").await });
+    entered_revoke.notified().await;
+
+    // While `/revoke` is still in flight, reconfigure `"del-race"` to Service B with an API key.
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "del-race".to_string(),
+        name: "Service B".to_string(),
+        endpoint_url: "https://service-b.example.com/mcp".to_string(),
+        auth_mode: AuthMode::ApiKey,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec![],
+        static_client_id: None,
+    })
+    .expect("reconfigure to B");
+    gw.set_api_key(SetApiKeyRequest {
+        connector_id: "del-race".to_string(),
+        api_key: "service-b-fresh-key".to_string(),
+    })
+    .expect("set B key");
+
+    // Release `/revoke` -> CAS delete must fail closed with UpstreamError and preserve Service B.
+    release_revoke.notify_one();
+    let del_err = del_task
+        .await
+        .expect("join delete")
+        .expect_err("stale delete after concurrent reconfiguration must fail");
+    assert_eq!(del_err.code(), ErrorCode::UpstreamError);
+
+    let (secret, _meta, cfg) = gw
+        .vault()
+        .load_secret("del-race")
+        .expect("load preserved connector")
+        .expect("Service B credential must remain intact");
+    assert_eq!(cfg.endpoint_url, "https://service-b.example.com/mcp");
+    assert_eq!(
+        secret,
+        SecretPayload::ApiKey {
+            api_key: "service-b-fresh-key".to_string()
+        }
+    );
+}
+
+/// Test-only `VaultStore` wrapper that atomically mutates a target connector to Service B
+/// (with a valid non-expiring API key and strictly newer `credential_epoch`) right on the second
+/// `load_vault()` call after arming—directly hitting `call_tool`'s post-gate
+/// `if cfg.credential_epoch != gate_epoch` check without going through `store_secret_if_epoch`.
+struct MutatingOnSecondLoadStore {
+    inner: AtomicFileVaultStore,
+    armed: Mutex<Option<SecondLoadMutation>>,
+}
+
+struct SecondLoadMutation {
+    connector_id: String,
+    new_endpoint_url: String,
+    new_api_key: String,
+    kek_bytes: [u8; 32],
+    loads_seen: usize,
+}
+
+impl MutatingOnSecondLoadStore {
+    fn new(inner: AtomicFileVaultStore) -> Self {
+        Self {
+            inner,
+            armed: Mutex::new(None),
+        }
+    }
+
+    fn arm(&self, connector_id: &str, new_endpoint_url: String, new_api_key: &str, key: [u8; 32]) {
+        *self.armed.lock().unwrap() = Some(SecondLoadMutation {
+            connector_id: connector_id.to_string(),
+            new_endpoint_url,
+            new_api_key: new_api_key.to_string(),
+            kek_bytes: key,
+            loads_seen: 0,
+        });
+    }
+}
+
+impl WrappedKeySlot for MutatingOnSecondLoadStore {
+    fn load_wrapped_kek(&self) -> keyring_core::error::KeyringResult<Option<WrappedKekRecord>> {
+        self.inner.load_wrapped_kek()
+    }
+
+    fn save_wrapped_kek(
+        &self,
+        record: &WrappedKekRecord,
+    ) -> keyring_core::error::KeyringResult<()> {
+        self.inner.save_wrapped_kek(record)
+    }
+
+    fn delete_wrapped_kek(&self) -> keyring_core::error::KeyringResult<()> {
+        self.inner.delete_wrapped_kek()
+    }
+}
+
+impl VaultStore for MutatingOnSecondLoadStore {
+    fn lock_exclusive(&self) -> keyring_core::error::KeyringResult<VaultLockGuard> {
+        self.inner.lock_exclusive()
+    }
+
+    fn load_vault(&self) -> keyring_core::error::KeyringResult<VaultSnapshot> {
+        let mut snapshot = self.inner.load_vault()?;
+        let mut guard = self.armed.lock().unwrap();
+        if let Some(ref mut mutation) = *guard {
+            mutation.loads_seen += 1;
+            if mutation.loads_seen == 2 {
+                if let Some(record) = snapshot.connectors.get_mut(&mutation.connector_id) {
+                    let next_epoch = snapshot
+                        .next_credential_epoch
+                        .max(record.config.credential_epoch + 1);
+                    snapshot.next_credential_epoch = next_epoch + 1;
+                    record.config.endpoint_url = mutation.new_endpoint_url.clone();
+                    record.config.credential_epoch = next_epoch;
+                    let kek = LoadedMasterKey::from_key(Zeroizing::new(mutation.kek_bytes));
+                    let aad = build_envelope_aad(
+                        &record.config.id,
+                        &record.config.endpoint_url,
+                        next_epoch,
+                        ENVELOPE_ALG_AES_256_GCM,
+                        &kek.key_id,
+                    );
+                    let envelope = seal_secret(
+                        &kek,
+                        &aad,
+                        &SecretPayload::ApiKey {
+                            api_key: mutation.new_api_key.clone(),
+                        },
+                    )?;
+                    record.secret_envelope = Some(envelope);
+                    record.credential_meta = CredentialMetadata::default();
+                }
+                self.inner.save_vault(&snapshot)?;
+                *guard = None;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn save_vault(&self, snapshot: &VaultSnapshot) -> keyring_core::error::KeyringResult<()> {
+        self.inner.save_vault(snapshot)
+    }
+
+    fn load_catalog_cache(&self) -> keyring_core::error::KeyringResult<CatalogCacheSnapshot> {
+        self.inner.load_catalog_cache()
+    }
+
+    fn save_catalog_cache(
+        &self,
+        cache: &CatalogCacheSnapshot,
+    ) -> keyring_core::error::KeyringResult<()> {
+        self.inner.save_catalog_cache(cache)
+    }
+}
+
+#[tokio::test]
+async fn call_tool_hits_post_gate_epoch_mismatch_guard_and_returns_upstream_error() {
+    let server_a = MockOAuthMcpServer::start().await;
+    *server_a.state.active_access_token.lock().unwrap() = "api-key-a".to_string();
+    let server_b = MockOAuthMcpServer::start().await;
+    *server_b.state.active_access_token.lock().unwrap() = "api-key-b".to_string();
+
+    let dir = tempdir().expect("tempdir");
+    let key = [0x4B; 32];
+    let wrapped_store = Arc::new(MutatingOnSecondLoadStore::new(AtomicFileVaultStore::new(
+        dir.path(),
+    )));
+    let provider = Arc::new(StaticTestRootKey { key }) as Arc<dyn RootKeyProvider>;
+    let gw = KeyringGateway::new(
+        provider,
+        Arc::clone(&wrapped_store) as Arc<dyn VaultStore>,
+        test_config(),
+    )
+    .expect("gateway");
+
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "direct-epoch".to_string(),
+        name: "Service A".to_string(),
+        endpoint_url: server_a.mcp_url(),
+        auth_mode: AuthMode::ApiKey,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec![],
+        static_client_id: None,
+    })
+    .expect("upsert A");
+    let summary = gw
+        .set_api_key(SetApiKeyRequest {
+            connector_id: "direct-epoch".to_string(),
+            api_key: "api-key-a".to_string(),
+        })
+        .expect("set key A");
+
+    // Seed read-only tool catalog so `call_tool` passes the permission gate immediately.
+    gw.vault()
+        .save_connector_tools_if_epoch(
+            "direct-epoch",
+            summary.config.credential_epoch,
+            vec![keyring_core::protocol::ToolDescriptor {
+                connector_id: "direct-epoch".to_string(),
+                connector_name: "Service A".to_string(),
+                name: "list_records".to_string(),
+                description: Some("Read-only tool".to_string()),
+                input_schema: json!({ "type": "object" }),
+                annotations: keyring_core::protocol::ToolAnnotations {
+                    read_only_hint: Some(true),
+                    destructive_hint: None,
+                    idempotent_hint: None,
+                    open_world_hint: None,
+                },
+            }],
+        )
+        .expect("seed catalog");
+
+    // Arm the store wrapper so load #1 (permission gate) sees Service A (epoch 2) and load #2
+    // (`resolve_auth_header` -> `load_secret`) atomically switches the connector to Service B
+    // (epoch 3, valid API key) without going through OAuth refresh or `store_secret_if_epoch`.
+    wrapped_store.arm("direct-epoch", server_b.mcp_url(), "api-key-b", key);
+
+    let err = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-1".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: None,
+            },
+            connector_id: "direct-epoch".to_string(),
+            tool_name: "list_records".to_string(),
+            arguments: Map::new(),
+        })
+        .await
+        .expect_err("post-gate epoch change must fail closed in call_tool");
+
+    // Strictly assert ONLY UpstreamError (removing `if cfg.credential_epoch != gate_epoch` would
+    // invoke Service B and fail this test).
+    assert_eq!(err.code(), ErrorCode::UpstreamError);
+    assert!(
+        server_a.state.tool_calls.lock().unwrap().is_empty(),
+        "Service A must receive zero tool calls"
+    );
+    assert!(
+        server_b.state.tool_calls.lock().unwrap().is_empty(),
+        "Service B must receive zero tool calls"
+    );
+}
+
+#[tokio::test]
+async fn oauth_status_and_post_completion_wait_preserve_pending_completed_and_failed_outcomes() {
+    let server = MockOAuthMcpServer::start().await;
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0x2A; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = KeyringGateway::new(provider, store, test_config()).expect("gateway");
+
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "status-conn".to_string(),
+        name: "Status Test".to_string(),
+        endpoint_url: server.mcp_url(),
+        auth_mode: AuthMode::OAuth21,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec!["read".to_string()],
+        static_client_id: None,
+    })
+    .expect("upsert");
+
+    // 1. Pending -> Completed flow + calling wait_oauth_completion AFTER completion.
+    let started = gw.start_oauth("status-conn").await.expect("start oauth 1");
+
+    let pending_resp = gw
+        .dispatch_control_json(
+            &json!({
+                "version": 1,
+                "id": "st-1",
+                "plane": "control",
+                "op": "connector.oauth_status",
+                "payload": { "state": started.state }
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(pending_resp.ok);
+    let pending_status: OAuthStatusResult =
+        serde_json::from_value(pending_resp.result.expect("result")).expect("parse status");
+    assert_eq!(pending_status.status, OAuthFlowStatus::Pending);
+    assert_eq!(pending_status.connector_id, "status-conn");
+    assert!(pending_status.connector.is_none());
+    assert!(pending_status.error.is_none());
+
+    // Complete callback first WITHOUT calling wait_oauth_completion yet.
+    let cb_url = format!(
+        "{}?code=auth-code-001&state={}&iss={}",
+        started.redirect_uri,
+        started.state,
+        url::form_urlencoded::byte_serialize(server.base_url.as_bytes()).collect::<String>()
+    );
+    let cb_resp = reqwest::get(&cb_url).await.expect("hit callback");
+    assert!(cb_resp.status().is_success());
+
+    // Wait once, then query both `connector.oauth_status` and `wait_oauth_completion` AFTER completion.
+    let first_wait = gw
+        .wait_oauth_completion(&started.state)
+        .await
+        .expect("initial wait");
+    assert_eq!(first_wait.auth_status, AuthStatus::Authorized);
+
+    let done_resp = gw
+        .dispatch_control_json(
+            &json!({
+                "version": 1,
+                "id": "st-2",
+                "plane": "control",
+                "op": "connector.oauth_status",
+                "payload": { "state": started.state }
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(done_resp.ok);
+    let done_status: OAuthStatusResult =
+        serde_json::from_value(done_resp.result.expect("result")).expect("parse done status");
+    assert_eq!(done_status.status, OAuthFlowStatus::Completed);
+    assert_eq!(
+        done_status.connector.as_ref().map(|c| c.auth_status),
+        Some(AuthStatus::Authorized)
+    );
+    assert!(done_status.error.is_none());
+
+    let late_wait = gw
+        .wait_oauth_completion(&started.state)
+        .await
+        .expect("post-completion wait_oauth_completion must still return terminal result");
+    assert_eq!(late_wait, first_wait);
+
+    // 2. Failed flow via callback error (`error=access_denied`).
+    let started_err = gw.start_oauth("status-conn").await.expect("start oauth 2");
+    let err_cb_url = format!(
+        "{}?error=access_denied&state={}",
+        started_err.redirect_uri, started_err.state
+    );
+    let _ = reqwest::get(&err_cb_url).await.expect("hit error callback");
+    let wait_err = gw
+        .wait_oauth_completion(&started_err.state)
+        .await
+        .expect_err("access_denied callback must fail");
+    assert_eq!(wait_err.code(), ErrorCode::OAuthError);
+
+    let failed_status = gw
+        .oauth_status(&started_err.state)
+        .expect("query failed status");
+    assert_eq!(failed_status.status, OAuthFlowStatus::Failed);
+    assert!(failed_status.connector.is_none());
+    let wire_err = failed_status.error.expect("failed error payload");
+    assert_eq!(wire_err.code, ErrorCode::OAuthError);
+    assert!(wire_err.message.contains("access_denied"));
+
+    // Calling wait_oauth_completion again after failure still returns the retained OAuthError.
+    let late_wait_err = gw
+        .wait_oauth_completion(&started_err.state)
+        .await
+        .expect_err("post-failure wait must return retained error");
+    assert_eq!(late_wait_err.code(), ErrorCode::OAuthError);
+
+    // 3. Timeout terminal status query: even when callback times out before caller queries,
+    //    both `wait_oauth_completion` and `connector.oauth_status` observe Failed / OAuthError.
+    let short_dir = tempdir().expect("tempdir short");
+    let short_store = Arc::new(AtomicFileVaultStore::new(short_dir.path())) as Arc<dyn VaultStore>;
+    let short_provider =
+        Arc::new(StaticTestRootKey { key: [0x2B; 32] }) as Arc<dyn RootKeyProvider>;
+    let mut short_cfg = test_config();
+    short_cfg.oauth_callback_timeout = Duration::from_millis(80);
+    let gw_short = KeyringGateway::new(short_provider, short_store, short_cfg).expect("gw_short");
+    gw_short
+        .upsert_connector(UpsertConnectorRequest {
+            id: "timeout-conn".to_string(),
+            name: "Timeout Test".to_string(),
+            endpoint_url: server.mcp_url(),
+            auth_mode: AuthMode::OAuth21,
+            policy: PermissionPolicy::Standard,
+            api_key_header_name: None,
+            api_key_prefix: None,
+            oauth_scopes: vec!["read".to_string()],
+            static_client_id: None,
+        })
+        .expect("upsert timeout");
+
+    let started_timeout = gw_short
+        .start_oauth("timeout-conn")
+        .await
+        .expect("start timeout oauth");
+    let timeout_err = gw_short
+        .wait_oauth_completion(&started_timeout.state)
+        .await
+        .expect_err("timeout must produce OAuthError");
+    assert_eq!(timeout_err.code(), ErrorCode::OAuthError);
+
+    let timeout_status = gw_short
+        .oauth_status(&started_timeout.state)
+        .expect("timeout terminal status must remain queryable");
+    assert_eq!(timeout_status.status, OAuthFlowStatus::Failed);
+    assert_eq!(
+        timeout_status.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::OAuthError)
+    );
+    assert_eq!(
+        gw_short
+            .wait_oauth_completion(&started_timeout.state)
+            .await
+            .expect_err("second wait after timeout still returns OAuthError")
+            .code(),
+        ErrorCode::OAuthError
+    );
+
+    // 4. Data Plane must forbid `connector.oauth_status`.
+    let forbidden_resp = gw
+        .dispatch_data_json(
+            &json!({
+                "version": 1,
+                "id": "st-3",
+                "plane": "data",
+                "op": "connector.oauth_status",
+                "payload": { "state": started.state }
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(!forbidden_resp.ok);
+    assert_eq!(
+        forbidden_resp.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::PlaneForbidden)
+    );
+}
+
+#[test]
+fn protocol_schema_ops_match_gateway_plane_enums_exactly() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let schema_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("spec")
+        .join("keyring-protocol-v1.schema.json");
+    let raw = std::fs::read_to_string(&schema_path).expect("read protocol schema");
+    let schema: Value = serde_json::from_str(&raw).expect("parse protocol schema");
+
+    let all_of = schema
+        .get("allOf")
+        .and_then(Value::as_array)
+        .expect("schema.allOf array");
+
+    let extract_plane_ops = |plane_name: &str| -> BTreeSet<String> {
+        let rule = all_of
+            .iter()
+            .find(|entry| {
+                entry
+                    .pointer("/if/properties/plane/const")
+                    .and_then(Value::as_str)
+                    == Some(plane_name)
+                    && entry.pointer("/if/properties/op").is_none()
+            })
+            .unwrap_or_else(|| panic!("missing plane '{plane_name}' op enum rule in schema"));
+
+        rule.pointer("/then/properties/op/enum")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("missing op enum array for plane '{plane_name}'"))
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .expect("schema op enum entry must be string")
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let schema_control_ops = extract_plane_ops("control");
+    let code_control_ops: BTreeSet<String> = ControlPlaneOp::all_wire_names()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        schema_control_ops, code_control_ops,
+        "ControlPlaneOp enum and spec/keyring-protocol-v1.schema.json control ops drifted"
+    );
+    assert!(schema_control_ops.contains("approval.issue"));
+    assert!(schema_control_ops.contains("connector.oauth_status"));
+
+    let schema_data_ops = extract_plane_ops("data");
+    let code_data_ops: BTreeSet<String> = DataPlaneOp::all_wire_names()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        schema_data_ops, code_data_ops,
+        "DataPlaneOp enum and spec/keyring-protocol-v1.schema.json data ops drifted"
+    );
 }

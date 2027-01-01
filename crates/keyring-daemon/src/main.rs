@@ -1,41 +1,44 @@
-//! Standalone `polyglot-keyring` sidecar daemon and CLI entrypoint (`ADR 0001`).
-//!
-//! Full UDS/loopback server and verification CLI subcommands land in Wave 2 Track 2A.
+//! Standalone `polyglot-keyring` sidecar daemon and verification CLI entrypoint (`ADR 0001`).
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
-use keyring_core::config::KeyringConfig;
-use keyring_core::gateway::validate_config;
-use keyring_core::KEYRING_PROTOCOL_VERSION;
+use keyring_daemon::cli::{execute_cli, Cli};
+use tracing_subscriber::EnvFilter;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "polyglot-keyring",
-    version,
-    about = "Local-first external MCP connector and credential isolation gateway"
-)]
-struct Cli {
-    /// Validate workspace configuration and protocol invariants, then exit.
-    #[arg(long)]
-    check: bool,
-}
+/// Hard upper bound on Tokio runtime teardown during process exit so no stray blocking worker
+/// (e.g., an abandoned stdin reader or slow peer disconnect) can hang process termination.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if cli.check {
-        let cfg = KeyringConfig::default();
-        if let Err(err) = validate_config(&cfg) {
-            eprintln!("config check failed: {err}");
+
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("failed to initialize async runtime: {err}");
             return ExitCode::FAILURE;
         }
-        println!("polyglot-keyring check OK (protocol v{KEYRING_PROTOCOL_VERSION})");
-        return ExitCode::SUCCESS;
-    }
+    };
 
-    println!(
-        "polyglot-keyring daemon v{} (Wave 0 scaffold; run with --check)",
-        env!("CARGO_PKG_VERSION")
-    );
-    ExitCode::SUCCESS
+    let exit_code = match runtime.block_on(execute_cli(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    };
+
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    exit_code
 }

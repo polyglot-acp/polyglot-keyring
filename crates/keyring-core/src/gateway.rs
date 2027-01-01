@@ -43,7 +43,8 @@ use crate::protocol::{
     AuthMode, AuthStatus, CallToolOutcome, CallToolRequest, CompleteOAuthCallbackRequest,
     ConnectorConfig, ConnectorSummary, OAuthStartResult, PermissionPolicy, RevokeOutcome, RpcPlane,
     SearchToolsRequest, SearchToolsResponse, SetApiKeyRequest, ToolDescriptor,
-    UpsertConnectorRequest, UpsertConnectorResult, VaultStatus, WireRequest, WireResponse,
+    UpsertConnectorRequest, UpsertConnectorResult, VaultStatus, WireError, WireRequest,
+    WireResponse,
 };
 use crate::vault::{CredentialMetadata, RootKeyProvider, SecretPayload, VaultManager, VaultStore};
 
@@ -53,6 +54,44 @@ use crate::vault::{CredentialMetadata, RootKeyProvider, SecretPayload, VaultMana
 /// request approvals without consuming them. Evicting the oldest *unused* token expires stale
 /// unconsumed challenges and NEVER revives an already-consumed token.
 const MAX_PENDING_APPROVAL_TOKENS: usize = 4096;
+
+/// Maximum number of finalized (completed or failed) OAuth transaction results retained in memory.
+///
+/// Rationale: Allows Host Control Plane callers (`wait_oauth_completion` / `connector.oauth_status`)
+/// to observe terminal authorization outcomes even after the callback finishes, fails, or times out,
+/// while bounding per-process memory with FIFO eviction in long-running daemon sessions.
+const MAX_RETAINED_OAUTH_RESULTS: usize = 64;
+
+/// Lifecycle status of an OAuth 2.1 authorization transaction identified by its `state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFlowStatus {
+    /// Browser authorization callback or token exchange is still in progress.
+    Pending,
+    /// Authorization succeeded and encrypted tokens were persisted in the vault.
+    Completed,
+    /// Authorization failed, was rejected (e.g., epoch changed), or timed out.
+    Failed,
+}
+
+/// Terminal or in-flight status report returned by [`KeyringGateway::oauth_status`] and the
+/// `connector.oauth_status` Control Plane operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthStatusResult {
+    /// Opaque CSRF `state` token identifying the OAuth transaction.
+    pub state: String,
+    /// Target connector identifier.
+    pub connector_id: String,
+    /// Current transaction lifecycle state (`pending`, `completed`, or `failed`).
+    pub status: OAuthFlowStatus,
+    /// Updated secret-free connector summary when `status == OAuthFlowStatus::Completed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<ConnectorSummary>,
+    /// Secret-safe error code and diagnostic message when `status == OAuthFlowStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WireError>,
+}
 
 /// Result returned by [`KeyringGateway::delete_connector`] combining local removal with honest
 /// remote RFC 7009 revocation status.
@@ -103,56 +142,112 @@ impl PendingApprovalStore {
     }
 }
 
-/// Exhaustive set of Host Control Plane RPC operations (single source of truth; no duplicate
-/// string allowlist).
+/// Exhaustive set of Host Control Plane RPC operations (single source of truth shared between
+/// runtime dispatch and schema contract parity tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlPlaneOp {
+pub enum ControlPlaneOp {
+    /// Query root trust backend status and connector count (`vault.status`).
     VaultStatus,
+    /// List configured connectors as secret-free summaries (`connector.list`).
     ConnectorList,
+    /// Insert or update a connector definition (`connector.upsert`).
     ConnectorUpsert,
+    /// Revoke and delete a connector (`connector.delete`).
     ConnectorDelete,
+    /// Update a connector's permission policy (`connector.set_policy`).
     ConnectorSetPolicy,
+    /// Encrypt and install an API key (`connector.set_api_key`).
     ConnectorSetApiKey,
+    /// Initiate an interactive OAuth 2.1 authorization flow (`connector.start_oauth`).
     ConnectorStartOAuth,
+    /// Query pending or retained terminal OAuth status (`connector.oauth_status`).
+    ConnectorOAuthStatus,
+    /// Deliver an out-of-band OAuth authorization callback (`connector.complete_oauth_callback`).
     ConnectorCompleteOAuthCallback,
+    /// Clear local credentials and perform RFC 7009 revocation (`connector.revoke`).
     ConnectorRevoke,
+    /// Synchronize a connector's cached tool catalog (`connector.sync_catalog`).
     ConnectorSyncCatalog,
+    /// Issue a one-time HMAC approval token bound to a challenge digest (`approval.issue`).
     ApprovalIssue,
 }
 
 impl ControlPlaneOp {
-    fn parse(op: &str) -> Option<Self> {
-        match op {
-            "vault.status" => Some(Self::VaultStatus),
-            "connector.list" => Some(Self::ConnectorList),
-            "connector.upsert" => Some(Self::ConnectorUpsert),
-            "connector.delete" => Some(Self::ConnectorDelete),
-            "connector.set_policy" => Some(Self::ConnectorSetPolicy),
-            "connector.set_api_key" => Some(Self::ConnectorSetApiKey),
-            "connector.start_oauth" => Some(Self::ConnectorStartOAuth),
-            "connector.complete_oauth_callback" => Some(Self::ConnectorCompleteOAuthCallback),
-            "connector.revoke" => Some(Self::ConnectorRevoke),
-            "connector.sync_catalog" => Some(Self::ConnectorSyncCatalog),
-            "approval.issue" => Some(Self::ApprovalIssue),
-            _ => None,
+    /// Exhaustive list of all Host Control Plane operations.
+    pub const ALL: &'static [Self] = &[
+        Self::VaultStatus,
+        Self::ConnectorList,
+        Self::ConnectorUpsert,
+        Self::ConnectorDelete,
+        Self::ConnectorSetPolicy,
+        Self::ConnectorSetApiKey,
+        Self::ConnectorStartOAuth,
+        Self::ConnectorOAuthStatus,
+        Self::ConnectorCompleteOAuthCallback,
+        Self::ConnectorRevoke,
+        Self::ConnectorSyncCatalog,
+        Self::ApprovalIssue,
+    ];
+
+    /// Returns the canonical wire `op` string for this Host Control Plane operation.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::VaultStatus => "vault.status",
+            Self::ConnectorList => "connector.list",
+            Self::ConnectorUpsert => "connector.upsert",
+            Self::ConnectorDelete => "connector.delete",
+            Self::ConnectorSetPolicy => "connector.set_policy",
+            Self::ConnectorSetApiKey => "connector.set_api_key",
+            Self::ConnectorStartOAuth => "connector.start_oauth",
+            Self::ConnectorOAuthStatus => "connector.oauth_status",
+            Self::ConnectorCompleteOAuthCallback => "connector.complete_oauth_callback",
+            Self::ConnectorRevoke => "connector.revoke",
+            Self::ConnectorSyncCatalog => "connector.sync_catalog",
+            Self::ApprovalIssue => "approval.issue",
         }
+    }
+
+    /// Returns all canonical wire `op` strings accepted on the Host Control Plane.
+    pub fn all_wire_names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|op| op.wire_name()).collect()
+    }
+
+    /// Parses a wire `op` string into a [`ControlPlaneOp`].
+    pub fn parse(op: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|v| v.wire_name() == op)
     }
 }
 
-/// Exhaustive set of Agent Data Plane RPC operations.
+/// Exhaustive set of Agent Data Plane RPC operations (single source of truth shared between
+/// runtime dispatch and schema contract parity tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DataPlaneOp {
+pub enum DataPlaneOp {
+    /// Search cached external MCP tool descriptors (`external_mcp.search`).
     ExternalMcpSearch,
+    /// Invoke an external MCP tool through the permission gate (`external_mcp.call`).
     ExternalMcpCall,
 }
 
 impl DataPlaneOp {
-    fn parse(op: &str) -> Option<Self> {
-        match op {
-            "external_mcp.search" => Some(Self::ExternalMcpSearch),
-            "external_mcp.call" => Some(Self::ExternalMcpCall),
-            _ => None,
+    /// Exhaustive list of all Agent Data Plane operations.
+    pub const ALL: &'static [Self] = &[Self::ExternalMcpSearch, Self::ExternalMcpCall];
+
+    /// Returns the canonical wire `op` string for this Agent Data Plane operation.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::ExternalMcpSearch => "external_mcp.search",
+            Self::ExternalMcpCall => "external_mcp.call",
         }
+    }
+
+    /// Returns all canonical wire `op` strings accepted on the Agent Data Plane.
+    pub fn all_wire_names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|op| op.wire_name()).collect()
+    }
+
+    /// Parses a wire `op` string into a [`DataPlaneOp`].
+    pub fn parse(op: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|v| v.wire_name() == op)
     }
 }
 
@@ -274,8 +369,56 @@ impl PendingOAuthError {
 type PendingCompletionValue = Option<Result<ConnectorSummary, PendingOAuthError>>;
 
 struct PendingOAuthEntry {
+    connector_id: String,
     manual_submitter: ManualCallbackSubmitter,
     completion_rx: watch::Receiver<PendingCompletionValue>,
+}
+
+struct FinishedOAuthEntry {
+    connector_id: String,
+    outcome: Result<ConnectorSummary, PendingOAuthError>,
+}
+
+#[derive(Default)]
+struct OAuthFlowStore {
+    active: HashMap<String, PendingOAuthEntry>,
+    finished: HashMap<String, FinishedOAuthEntry>,
+    finished_fifo: VecDeque<String>,
+}
+
+impl OAuthFlowStore {
+    fn insert_active(&mut self, state: String, entry: PendingOAuthEntry) {
+        self.active.insert(state, entry);
+    }
+
+    fn record_finished(
+        &mut self,
+        state: String,
+        connector_id: String,
+        outcome: Result<ConnectorSummary, PendingOAuthError>,
+    ) {
+        self.active.remove(&state);
+        let is_new = self
+            .finished
+            .insert(
+                state.clone(),
+                FinishedOAuthEntry {
+                    connector_id,
+                    outcome,
+                },
+            )
+            .is_none();
+        if is_new {
+            self.finished_fifo.push_back(state);
+            while self.finished.len() > MAX_RETAINED_OAUTH_RESULTS {
+                if let Some(oldest) = self.finished_fifo.pop_front() {
+                    self.finished.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Unified two-plane local external MCP credential isolation gateway.
@@ -286,7 +429,7 @@ pub struct KeyringGateway {
     mcp_client: StreamableHttpMcpClient,
     refresher: Arc<SingleFlightRefresher>,
     approval_signer: ApprovalTokenSigner,
-    pending_oauth: Arc<StdMutex<HashMap<String, PendingOAuthEntry>>>,
+    oauth_flows: Arc<StdMutex<OAuthFlowStore>>,
     pending_approvals: Arc<StdMutex<PendingApprovalStore>>,
 }
 
@@ -317,7 +460,7 @@ impl KeyringGateway {
             mcp_client,
             refresher: Arc::new(SingleFlightRefresher::new()),
             approval_signer: ApprovalTokenSigner::new(),
-            pending_oauth: Arc::new(StdMutex::new(HashMap::new())),
+            oauth_flows: Arc::new(StdMutex::new(OAuthFlowStore::default())),
             pending_approvals: Arc::new(StdMutex::new(PendingApprovalStore::default())),
         })
     }
@@ -369,8 +512,8 @@ impl KeyringGateway {
     }
 
     /// Deletes a connector after first attempting RFC 7009 remote token revocation (and atomic
-    /// local credential destruction), reporting remote revocation honestly in
-    /// [`DeleteConnectorResult`].
+    /// local credential destruction), then performing an epoch-guarded CAS delete so a concurrent
+    /// reconfiguration or re-login during the network revocation call is never accidentally deleted.
     pub async fn delete_connector(
         &self,
         connector_id: &str,
@@ -388,8 +531,11 @@ impl KeyringGateway {
             Err(err) => return Err(err),
         }
 
-        let revoke_outcome = self.revoke_connector(connector_id).await?;
-        let deleted = self.vault.delete_connector(connector_id)?;
+        let (revoke_outcome, post_revoke_epoch) =
+            self.revoke_connector_with_epoch(connector_id).await?;
+        let deleted = self
+            .vault
+            .delete_connector_if_epoch(connector_id, post_revoke_epoch)?;
 
         Ok(DeleteConnectorResult {
             connector_id: connector_id.to_string(),
@@ -507,13 +653,14 @@ impl KeyringGateway {
 
         let (completion_tx, completion_rx) = watch::channel(None);
         {
-            let mut map = self
-                .pending_oauth
+            let mut store = self
+                .oauth_flows
                 .lock()
-                .map_err(|_| KeyringError::OAuth("pending OAuth map poisoned".into()))?;
-            map.insert(
+                .map_err(|_| KeyringError::OAuth("OAuth flow store poisoned".into()))?;
+            store.insert_active(
                 state.clone(),
                 PendingOAuthEntry {
+                    connector_id: connector_id.to_string(),
                     manual_submitter,
                     completion_rx,
                 },
@@ -523,7 +670,7 @@ impl KeyringGateway {
         let vault = Arc::clone(&self.vault);
         let http = self.oauth_http.clone();
         let config = self.config.clone();
-        let pending_map = Arc::clone(&self.pending_oauth);
+        let oauth_flows = Arc::clone(&self.oauth_flows);
         let connector_id_owned = connector_id.to_string();
         let state_owned = state.clone();
         let redirect_uri_owned = redirect_uri.clone();
@@ -575,10 +722,15 @@ impl KeyringGateway {
             }
             .await;
 
-            let _ = completion_tx.send(Some(outcome.map_err(PendingOAuthError::from_keyring)));
-            if let Ok(mut map) = pending_map.lock() {
-                map.remove(&state_owned);
+            let terminal = outcome.map_err(PendingOAuthError::from_keyring);
+            if let Ok(mut store) = oauth_flows.lock() {
+                store.record_finished(
+                    state_owned.clone(),
+                    connector_id_owned.clone(),
+                    terminal.clone(),
+                );
             }
+            let _ = completion_tx.send(Some(terminal));
         });
 
         Ok(OAuthStartResult {
@@ -590,17 +742,26 @@ impl KeyringGateway {
     }
 
     /// Waits for an in-flight OAuth transaction identified by `state` to finish exchanging its
-    /// authorization code and persist encrypted credentials.
+    /// authorization code and persist encrypted credentials, or immediately returns the retained
+    /// terminal result if the transaction already completed, failed, or timed out.
     pub async fn wait_oauth_completion(&self, state: &str) -> KeyringResult<ConnectorSummary> {
         let mut rx = {
-            let map = self
-                .pending_oauth
+            let store = self
+                .oauth_flows
                 .lock()
-                .map_err(|_| KeyringError::OAuth("pending OAuth map poisoned".into()))?;
-            let entry = map.get(state).ok_or_else(|| {
-                KeyringError::OAuth("no pending OAuth transaction found for state".to_string())
-            })?;
-            entry.completion_rx.clone()
+                .map_err(|_| KeyringError::OAuth("OAuth flow store poisoned".into()))?;
+            if let Some(entry) = store.active.get(state) {
+                entry.completion_rx.clone()
+            } else if let Some(done) = store.finished.get(state) {
+                return done
+                    .outcome
+                    .clone()
+                    .map_err(PendingOAuthError::into_keyring);
+            } else {
+                return Err(KeyringError::OAuth(
+                    "no OAuth transaction found for state".to_string(),
+                ));
+            }
         };
 
         loop {
@@ -608,11 +769,65 @@ impl KeyringGateway {
                 return result.map_err(PendingOAuthError::into_keyring);
             }
             if rx.changed().await.is_err() {
+                if let Ok(store) = self.oauth_flows.lock() {
+                    if let Some(done) = store.finished.get(state) {
+                        return done
+                            .outcome
+                            .clone()
+                            .map_err(PendingOAuthError::into_keyring);
+                    }
+                }
                 return Err(KeyringError::OAuth(
                     "OAuth completion task terminated unexpectedly".to_string(),
                 ));
             }
         }
+    }
+
+    /// Queries the current status (`pending`, `completed`, or `failed`) of an OAuth 2.1
+    /// transaction identified by `state`, returning secret-safe diagnostics or the updated
+    /// [`ConnectorSummary`].
+    pub fn oauth_status(&self, state: &str) -> KeyringResult<OAuthStatusResult> {
+        let trimmed = state.trim();
+        if trimmed.is_empty() {
+            return Err(KeyringError::InvalidRequest(
+                "state must not be empty".to_string(),
+            ));
+        }
+
+        let store = self
+            .oauth_flows
+            .lock()
+            .map_err(|_| KeyringError::OAuth("OAuth flow store poisoned".into()))?;
+
+        if let Some(entry) = store.active.get(trimmed) {
+            if let Some(outcome) = entry.completion_rx.borrow().clone() {
+                return Ok(build_oauth_status_result(
+                    trimmed.to_string(),
+                    entry.connector_id.clone(),
+                    outcome,
+                ));
+            }
+            return Ok(OAuthStatusResult {
+                state: trimmed.to_string(),
+                connector_id: entry.connector_id.clone(),
+                status: OAuthFlowStatus::Pending,
+                connector: None,
+                error: None,
+            });
+        }
+
+        if let Some(done) = store.finished.get(trimmed) {
+            return Ok(build_oauth_status_result(
+                trimmed.to_string(),
+                done.connector_id.clone(),
+                done.outcome.clone(),
+            ));
+        }
+
+        Err(KeyringError::OAuth(
+            "no OAuth transaction found for state".to_string(),
+        ))
     }
 
     /// Completes an in-flight OAuth transaction manually (used by mobile Chrome Custom Tabs
@@ -622,14 +837,21 @@ impl KeyringGateway {
         req: CompleteOAuthCallbackRequest,
     ) -> KeyringResult<ConnectorSummary> {
         let (submitter, mut rx) = {
-            let map = self
-                .pending_oauth
+            let store = self
+                .oauth_flows
                 .lock()
-                .map_err(|_| KeyringError::OAuth("pending OAuth map poisoned".into()))?;
-            let entry = map.get(&req.state).ok_or_else(|| {
-                KeyringError::OAuth("no pending OAuth transaction found for state".to_string())
-            })?;
-            (entry.manual_submitter.clone(), entry.completion_rx.clone())
+                .map_err(|_| KeyringError::OAuth("OAuth flow store poisoned".into()))?;
+            if let Some(entry) = store.active.get(&req.state) {
+                (entry.manual_submitter.clone(), entry.completion_rx.clone())
+            } else if store.finished.contains_key(&req.state) {
+                return Err(KeyringError::OAuth(
+                    "OAuth callback transaction already finalized".to_string(),
+                ));
+            } else {
+                return Err(KeyringError::OAuth(
+                    "no pending OAuth transaction found for state".to_string(),
+                ));
+            }
         };
 
         submitter.submit(&req.state, req.code, req.iss)?;
@@ -639,6 +861,14 @@ impl KeyringGateway {
                 return result.map_err(PendingOAuthError::into_keyring);
             }
             if rx.changed().await.is_err() {
+                if let Ok(store) = self.oauth_flows.lock() {
+                    if let Some(done) = store.finished.get(&req.state) {
+                        return done
+                            .outcome
+                            .clone()
+                            .map_err(PendingOAuthError::into_keyring);
+                    }
+                }
                 return Err(KeyringError::OAuth(
                     "OAuth completion task terminated unexpectedly".to_string(),
                 ));
@@ -650,25 +880,42 @@ impl KeyringGateway {
     /// `credential_epoch`) and attempts RFC 7009 remote revocation using strictly the decrypted
     /// `SecretPayload::OAuthTokens` routing metadata and auth method.
     pub async fn revoke_connector(&self, connector_id: &str) -> KeyringResult<RevokeOutcome> {
-        let prior = self.vault.clear_credentials(connector_id, true)?;
+        self.revoke_connector_with_epoch(connector_id)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    async fn revoke_connector_with_epoch(
+        &self,
+        connector_id: &str,
+    ) -> KeyringResult<(RevokeOutcome, u64)> {
+        let (post_revoke_epoch, prior) = self
+            .vault
+            .clear_credentials_returning_epoch(connector_id, true)?;
         let Some((maybe_secret, _prior_meta, prior_cfg)) = prior else {
-            return Ok(RevokeOutcome {
-                connector_id: connector_id.to_string(),
-                local_cleared: true,
-                remote_revoked: false,
-                remote_note: Some("connector had no stored credentials".to_string()),
-            });
+            return Ok((
+                RevokeOutcome {
+                    connector_id: connector_id.to_string(),
+                    local_cleared: true,
+                    remote_revoked: false,
+                    remote_note: Some("connector had no stored credentials".to_string()),
+                },
+                post_revoke_epoch,
+            ));
         };
 
         if prior_cfg.auth_mode == AuthMode::ApiKey {
-            return Ok(RevokeOutcome {
-                connector_id: connector_id.to_string(),
-                local_cleared: true,
-                remote_revoked: false,
-                remote_note: Some(
-                    "static api_key connectors have no remote revocation endpoint".to_string(),
-                ),
-            });
+            return Ok((
+                RevokeOutcome {
+                    connector_id: connector_id.to_string(),
+                    local_cleared: true,
+                    remote_revoked: false,
+                    remote_note: Some(
+                        "static api_key connectors have no remote revocation endpoint".to_string(),
+                    ),
+                },
+                post_revoke_epoch,
+            ));
         }
 
         let Some(SecretPayload::OAuthTokens {
@@ -681,15 +928,18 @@ impl KeyringGateway {
             ..
         }) = maybe_secret
         else {
-            return Ok(RevokeOutcome {
-                connector_id: connector_id.to_string(),
-                local_cleared: true,
-                remote_revoked: false,
-                remote_note: Some(
-                    "local ciphertext cleared, but prior OAuth envelope could not be unsealed for remote revocation"
-                        .to_string(),
-                ),
-            });
+            return Ok((
+                RevokeOutcome {
+                    connector_id: connector_id.to_string(),
+                    local_cleared: true,
+                    remote_revoked: false,
+                    remote_note: Some(
+                        "local ciphertext cleared, but prior OAuth envelope could not be unsealed for remote revocation"
+                            .to_string(),
+                    ),
+                },
+                post_revoke_epoch,
+            ));
         };
 
         let (remote_revoked, remote_note) = revoke_remote_tokens_with_params(
@@ -706,12 +956,15 @@ impl KeyringGateway {
         )
         .await;
 
-        Ok(RevokeOutcome {
-            connector_id: connector_id.to_string(),
-            local_cleared: true,
-            remote_revoked,
-            remote_note,
-        })
+        Ok((
+            RevokeOutcome {
+                connector_id: connector_id.to_string(),
+                local_cleared: true,
+                remote_revoked,
+                remote_note,
+            },
+            post_revoke_epoch,
+        ))
     }
 
     /// Synchronizes a connector's tool catalog from upstream `tools/list` (with on-demand OAuth
@@ -994,6 +1247,15 @@ impl KeyringGateway {
                 let req: StartOAuthPayload = from_json(op, payload)?;
                 to_json(self.start_oauth(&req.connector_id).await?)
             }
+            ControlPlaneOp::ConnectorOAuthStatus => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct OAuthStatusPayload {
+                    state: String,
+                }
+                let req: OAuthStatusPayload = from_json(op, payload)?;
+                to_json(self.oauth_status(&req.state)?)
+            }
             ControlPlaneOp::ConnectorCompleteOAuthCallback => {
                 let req: CompleteOAuthCallbackRequest = from_json(op, payload)?;
                 to_json(self.complete_oauth_callback(req).await?)
@@ -1274,6 +1536,35 @@ impl KeyringGateway {
             ));
         }
         Ok(())
+    }
+}
+
+fn build_oauth_status_result(
+    state: String,
+    connector_id: String,
+    outcome: Result<ConnectorSummary, PendingOAuthError>,
+) -> OAuthStatusResult {
+    match outcome {
+        Ok(summary) => OAuthStatusResult {
+            state,
+            connector_id,
+            status: OAuthFlowStatus::Completed,
+            connector: Some(summary),
+            error: None,
+        },
+        Err(err) => {
+            let keyring_err = err.into_keyring();
+            OAuthStatusResult {
+                state,
+                connector_id,
+                status: OAuthFlowStatus::Failed,
+                connector: None,
+                error: Some(WireError {
+                    code: keyring_err.code(),
+                    message: keyring_err.to_string(),
+                }),
+            }
+        }
     }
 }
 

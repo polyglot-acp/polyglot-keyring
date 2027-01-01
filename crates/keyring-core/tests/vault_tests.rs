@@ -1709,3 +1709,75 @@ fn delete_and_recreate_never_reuses_epoch_and_catalog_write_enforces_epoch() {
         )
         .expect("current-epoch catalog write succeeds");
 }
+
+#[test]
+fn vault_snapshot_rejects_missing_next_credential_epoch() {
+    let missing_epoch_json = json!({
+        "schemaVersion": 1,
+        "connectors": {}
+    })
+    .to_string();
+
+    let parse_err = serde_json::from_str::<keyring_core::vault::VaultSnapshot>(&missing_epoch_json)
+        .expect_err("VaultSnapshot without nextCredentialEpoch must fail deserialization");
+    assert!(
+        parse_err.to_string().contains("nextCredentialEpoch"),
+        "expected missing field diagnostic, got: {parse_err}"
+    );
+
+    let dir = tempdir().expect("tempdir");
+    let store = AtomicFileVaultStore::new(dir.path());
+    std::fs::write(store.vault_path(), missing_epoch_json).expect("write malformed vault.json");
+    let load_err = store
+        .load_vault()
+        .expect_err("AtomicFileVaultStore must reject vault.json missing nextCredentialEpoch");
+    assert_eq!(load_err.code(), ErrorCode::VaultStorageError);
+}
+
+#[test]
+fn delete_connector_if_epoch_enforces_cas() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-del-cas", 0x4D));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider, store, KeyringConfig::default());
+
+    let created = manager
+        .upsert_connector(sample_upsert_req(
+            "cas-del",
+            "https://service-a.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("create service A");
+    let epoch_a = created.connector.config.credential_epoch;
+
+    // Concurrent reconfiguration advances epoch -> deleting with stale epoch_a must fail closed.
+    let updated = manager
+        .upsert_connector(sample_upsert_req(
+            "cas-del",
+            "https://service-b.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("update to service B");
+    let epoch_b = updated.connector.config.credential_epoch;
+    assert!(epoch_b > epoch_a);
+
+    let err = manager
+        .delete_connector_if_epoch("cas-del", epoch_a)
+        .expect_err("stale epoch delete must be rejected");
+    assert_eq!(err.code(), ErrorCode::UpstreamError);
+    assert_eq!(
+        manager
+            .get_connector("cas-del")
+            .expect("service B preserved")
+            .config
+            .endpoint_url,
+        "https://service-b.example.com/mcp"
+    );
+
+    // Matching epoch succeeds and subsequent calls on the missing connector return Ok(false).
+    assert!(manager
+        .delete_connector_if_epoch("cas-del", epoch_b)
+        .expect("matching epoch delete"));
+    assert!(!manager
+        .delete_connector_if_epoch("cas-del", epoch_b)
+        .expect("deleting missing connector is idempotent false"));
+}
