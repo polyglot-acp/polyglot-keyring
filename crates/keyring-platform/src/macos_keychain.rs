@@ -14,7 +14,7 @@ use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::data::CFData;
 use core_foundation::dictionary::CFDictionary;
-use core_foundation::string::CFString;
+use core_foundation::string::{CFString, CFStringRef};
 use keyring_core::error::{KeyringError, KeyringResult};
 use keyring_core::protocol::SecurityLevel;
 use keyring_core::vault::{LoadedMasterKey, RootKeyProvider, WrappedKeySlot};
@@ -22,10 +22,15 @@ use security_framework::passwords::{delete_generic_password, get_generic_passwor
 use security_framework_sys::access_control::kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
 use security_framework_sys::base::{errSecDuplicateItem, errSecSuccess};
 use security_framework_sys::item::{
-    kSecAttrAccessible, kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass,
-    kSecClassGenericPassword, kSecValueData,
+    kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass, kSecClassGenericPassword,
+    kSecValueData,
 };
 use security_framework_sys::keychain_item::{SecItemAdd, SecItemUpdate};
+
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    static kSecAttrAccessible: CFStringRef;
+}
 
 use crate::{
     decode_master_key_bytes, generate_master_key, normalize_namespace, DEFAULT_ACCOUNT_NAME,
