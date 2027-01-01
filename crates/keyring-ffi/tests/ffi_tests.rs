@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +52,53 @@ impl Drop for TempVaultDir {
     }
 }
 
+/// Deterministic pause/release hook used to hold a host callback in flight across threads.
+struct CallbackPauseGate {
+    entered: (Mutex<bool>, Condvar),
+    release: (Mutex<bool>, Condvar),
+    exit_seq: AtomicUsize,
+}
+
+impl CallbackPauseGate {
+    fn new() -> Self {
+        Self {
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+            exit_seq: AtomicUsize::new(0),
+        }
+    }
+
+    fn signal_entered(&self) {
+        let (lock, cv) = &self.entered;
+        let mut guard = lock.lock().expect("entered lock");
+        *guard = true;
+        cv.notify_all();
+    }
+
+    fn wait_until_entered(&self) {
+        let (lock, cv) = &self.entered;
+        let mut guard = lock.lock().expect("entered lock");
+        while !*guard {
+            guard = cv.wait(guard).expect("entered wait");
+        }
+    }
+
+    fn wait_until_released(&self) {
+        let (lock, cv) = &self.release;
+        let mut guard = lock.lock().expect("release lock");
+        while !*guard {
+            guard = cv.wait(guard).expect("release wait");
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &self.release;
+        let mut guard = lock.lock().expect("release lock");
+        *guard = true;
+        cv.notify_all();
+    }
+}
+
 /// Simulated Android Keystore StrongBox host state bridged over C-ABI `user_data`.
 struct MockStrongBoxHost {
     mask: [u8; 32],
@@ -60,6 +107,7 @@ struct MockStrongBoxHost {
     corrupt_out_len: AtomicBool,
     wrap_calls: AtomicUsize,
     unwrap_calls: AtomicUsize,
+    pause_wrap: Option<(Arc<CallbackPauseGate>, Arc<AtomicUsize>)>,
 }
 
 impl MockStrongBoxHost {
@@ -75,7 +123,14 @@ impl MockStrongBoxHost {
             corrupt_out_len: AtomicBool::new(false),
             wrap_calls: AtomicUsize::new(0),
             unwrap_calls: AtomicUsize::new(0),
+            pause_wrap: None,
         }
+    }
+
+    fn with_wrap_pause(seed: u8, gate: Arc<CallbackPauseGate>, seq: Arc<AtomicUsize>) -> Self {
+        let mut host = Self::new(seed);
+        host.pause_wrap = Some((gate, seq));
+        host
     }
 
     fn callbacks(&self) -> KeyringKeyWrapCallbacks {
@@ -105,6 +160,11 @@ extern "C" fn mock_wrap_kek(
     let host = unsafe { &*(user_data.cast::<MockStrongBoxHost>()) };
     host.wrap_calls.fetch_add(1, Ordering::SeqCst);
 
+    if let Some((ref gate, _)) = host.pause_wrap {
+        gate.signal_entered();
+        gate.wait_until_released();
+    }
+
     if host.fail_wrap.load(Ordering::SeqCst) {
         return -1;
     }
@@ -128,6 +188,10 @@ extern "C" fn mock_wrap_kek(
     }
     // SAFETY: `out_len` is non-null and valid for a single write.
     unsafe { *out_len = needed };
+    if let Some((ref gate, ref seq)) = host.pause_wrap {
+        let order = seq.fetch_add(1, Ordering::SeqCst) + 1;
+        gate.exit_seq.store(order, Ordering::SeqCst);
+    }
     0
 }
 
@@ -528,13 +592,35 @@ fn null_pointers_invalid_utf8_malformed_json_and_zeroed_callbacks_fail_safely() 
     assert_eq!(data_null["ok"], false);
     assert_eq!(data_null["error"]["code"], "invalid_request");
 
-    // Null config_json / null callbacks / zeroed callbacks struct -> null handle + invalid_request.
+    // Null config_json / missing securityLevel / null callbacks / zeroed callbacks -> invalid_request.
     let vault_dir = TempVaultDir::new("safety-boundaries");
     let host = MockStrongBoxHost::new(0x77);
     let callbacks = host.callbacks();
-    let valid_cfg =
-        CString::new(json!({ "vaultDir": vault_dir.path().to_string_lossy() }).to_string())
-            .expect("valid CString");
+    let valid_cfg = CString::new(
+        json!({
+            "vaultDir": vault_dir.path().to_string_lossy(),
+            "securityLevel": "android_strongbox"
+        })
+        .to_string(),
+    )
+    .expect("valid CString");
+
+    // Omitting `securityLevel` or passing `null` must fail closed with `invalid_request`.
+    for missing_sec_cfg in [
+        json!({ "vaultDir": vault_dir.path().to_string_lossy() }),
+        json!({ "vaultDir": vault_dir.path().to_string_lossy(), "securityLevel": null }),
+    ] {
+        let c_cfg = CString::new(missing_sec_cfg.to_string()).expect("valid CString");
+        let mut err_ptr_sec: *mut c_char = ptr::null_mut();
+        // SAFETY: `c_cfg`, `callbacks`, and `err_ptr_sec` satisfy FFI preconditions.
+        let h_sec =
+            unsafe { keyring_create_with_callbacks(c_cfg.as_ptr(), &callbacks, &mut err_ptr_sec) };
+        assert!(h_sec.is_null());
+        // SAFETY: `err_ptr_sec` was written by `keyring_create_with_callbacks`.
+        let err_sec = unsafe { take_json_response(err_ptr_sec) };
+        assert_eq!(err_sec["ok"], false);
+        assert_eq!(err_sec["error"]["code"], "invalid_request");
+    }
 
     let mut err_ptr: *mut c_char = ptr::null_mut();
     // SAFETY: Null config_json must fail cleanly and populate `err_ptr`.
@@ -949,6 +1035,269 @@ fn cross_restart_decrypts_secret_for_sync_catalog_search_and_concurrent_calls() 
 
     // SAFETY: Both worker threads joined; `handle2` is destroyed once.
     unsafe { keyring_destroy(handle2) };
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn single_owner_vault_lock_rejects_second_handle_until_first_is_destroyed() {
+    let vault_dir = TempVaultDir::new("single-owner-lock");
+    let host = MockStrongBoxHost::new(0x44);
+
+    let handle1 = create_handle_with_host(vault_dir.path(), &host, false);
+
+    // Second callback handle on the exact same vaultDir must fail closed with vault_unavailable.
+    let cb_cfg = CString::new(
+        json!({
+            "vaultDir": vault_dir.path().to_string_lossy(),
+            "securityLevel": "android_strongbox"
+        })
+        .to_string(),
+    )
+    .expect("valid CString");
+    let callbacks = host.callbacks();
+    let mut err_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: `cb_cfg`, `callbacks`, and `err_ptr` satisfy FFI preconditions.
+    let handle2 =
+        unsafe { keyring_create_with_callbacks(cb_cfg.as_ptr(), &callbacks, &mut err_ptr) };
+    assert!(
+        handle2.is_null(),
+        "second handle on same vaultDir must fail"
+    );
+    // SAFETY: `err_ptr` was written by `keyring_create_with_callbacks`.
+    let err_json = unsafe { take_json_response(err_ptr) };
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error"]["code"], "vault_unavailable");
+
+    // Default desktop handle on the same vaultDir must also fail closed with vault_unavailable.
+    let default_cfg =
+        CString::new(json!({ "vaultDir": vault_dir.path().to_string_lossy() }).to_string())
+            .expect("valid CString");
+    let mut default_err_ptr: *mut c_char = ptr::null_mut();
+    // SAFETY: `default_cfg` and `default_err_ptr` satisfy FFI preconditions.
+    let handle_default =
+        unsafe { keyring_create_default(default_cfg.as_ptr(), &mut default_err_ptr) };
+    assert!(
+        handle_default.is_null(),
+        "default handle on already-owned vaultDir must fail"
+    );
+    // SAFETY: `default_err_ptr` was written by `keyring_create_default`.
+    let default_err_json = unsafe { take_json_response(default_err_ptr) };
+    assert_eq!(default_err_json["ok"], false);
+    assert_eq!(default_err_json["error"]["code"], "vault_unavailable");
+
+    // Destroying handle1 releases the owner lock after runtime shutdown, allowing handle3.
+    // SAFETY: `handle1` is valid and destroyed once.
+    unsafe { keyring_destroy(handle1) };
+
+    let handle3 = create_handle_with_host(vault_dir.path(), &host, false);
+    let status = call_control(
+        handle3,
+        &json!({
+            "version": 1,
+            "id": "after-release",
+            "plane": "control",
+            "op": "vault.status",
+            "payload": {}
+        }),
+    );
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["result"]["securityLevel"], "android_strongbox");
+
+    // SAFETY: `handle3` is valid and destroyed once.
+    unsafe { keyring_destroy(handle3) };
+}
+
+#[test]
+fn destroy_drains_in_flight_background_callback_and_prevents_post_destroy_invocations() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock OAuth server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let base_for_server = base_url.clone();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_for_server = Arc::clone(&stop_flag);
+    let server_thread = thread::spawn(move || {
+        while !stop_for_server.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_for_server.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some((headers_lower, _body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            let first_line = headers_lower.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/");
+
+            let body_str = match (method, path) {
+                ("get", "/.well-known/oauth-protected-resource/mcp")
+                | ("get", "/.well-known/oauth-protected-resource") => json!({
+                    "resource": format!("{base_for_server}/mcp"),
+                    "authorization_servers": [base_for_server],
+                    "scopes_supported": ["read"],
+                    "bearer_methods_supported": ["header"]
+                })
+                .to_string(),
+                ("get", "/.well-known/oauth-authorization-server") => json!({
+                    "issuer": base_for_server,
+                    "authorization_endpoint": format!("{base_for_server}/authorize"),
+                    "token_endpoint": format!("{base_for_server}/token"),
+                    "scopes_supported": ["read"],
+                    "response_types_supported": ["code"],
+                    "grant_types_supported": ["authorization_code"],
+                    "token_endpoint_auth_methods_supported": ["none"],
+                    "code_challenge_methods_supported": ["S256"]
+                })
+                .to_string(),
+                ("post", "/token") => json!({
+                    "access_token": "test-token-placeholder-oauth-drain",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": "read"
+                })
+                .to_string(),
+                _ => {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    continue;
+                }
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+                body_str.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let vault_dir = TempVaultDir::new("destroy-drain-callback");
+    let pause_gate = Arc::new(CallbackPauseGate::new());
+    let seq = Arc::new(AtomicUsize::new(0));
+    let host = MockStrongBoxHost::with_wrap_pause(0x6B, Arc::clone(&pause_gate), Arc::clone(&seq));
+
+    let handle = create_handle_with_host(vault_dir.path(), &host, true);
+
+    let upsert = call_control(
+        handle,
+        &json!({
+            "version": 1,
+            "plane": "control",
+            "op": "connector.upsert",
+            "payload": {
+                "id": "oauth-drain-demo",
+                "name": "OAuth Drain Demo",
+                "endpointUrl": format!("{base_url}/mcp"),
+                "authMode": "oauth21",
+                "staticClientId": "test-static-client",
+                "policy": "standard"
+            }
+        }),
+    );
+    assert_eq!(upsert["ok"], true, "upsert failed: {upsert}");
+
+    // `start_oauth` returns immediately while spawning its background callback completion task.
+    let started = call_control(
+        handle,
+        &json!({
+            "version": 1,
+            "plane": "control",
+            "op": "connector.start_oauth",
+            "payload": { "connectorId": "oauth-drain-demo" }
+        }),
+    );
+    assert_eq!(started["ok"], true, "start_oauth failed: {started}");
+    let state = started["result"]["state"]
+        .as_str()
+        .expect("oauth state")
+        .to_string();
+    let redirect_uri = started["result"]["redirectUri"]
+        .as_str()
+        .expect("redirectUri")
+        .to_string();
+
+    // Deliver the loopback authorization callback so the background Tokio task exchanges the code
+    // and enters `wrap_kek` while NO `keyring_call_*` call is active.
+    let cb_authority = redirect_uri
+        .strip_prefix("http://")
+        .expect("http loopback redirect_uri")
+        .split('/')
+        .next()
+        .expect("loopback host:port");
+    let mut cb_stream = TcpStream::connect(cb_authority).expect("connect to oauth callback port");
+    let cb_req = format!(
+        "GET /callback?code=test-code-placeholder&state={state} HTTP/1.1\r\nHost: {cb_authority}\r\nConnection: close\r\n\r\n"
+    );
+    cb_stream
+        .write_all(cb_req.as_bytes())
+        .expect("send oauth callback");
+    let _ = cb_stream.shutdown(std::net::Shutdown::Write);
+
+    // Wait deterministically until the background Tokio worker thread is paused inside `wrap_kek`.
+    pause_gate.wait_until_entered();
+
+    let destroy_started = Arc::new((Mutex::new(false), Condvar::new()));
+    let destroy_started_clone = Arc::clone(&destroy_started);
+    let destroy_finished = Arc::new(AtomicBool::new(false));
+    let destroy_finished_clone = Arc::clone(&destroy_finished);
+    let destroy_exit_seq = Arc::new(AtomicUsize::new(0));
+    let destroy_exit_seq_clone = Arc::clone(&destroy_exit_seq);
+    let seq_for_destroy = Arc::clone(&seq);
+    let handle_addr = handle as usize;
+
+    let destroyer = thread::spawn(move || {
+        {
+            let (lock, cv) = &*destroy_started_clone;
+            let mut guard = lock.lock().expect("destroy_started lock");
+            *guard = true;
+            cv.notify_all();
+        }
+        // SAFETY: No `keyring_call_*` is in flight; `handle` is destroyed once.
+        unsafe { keyring_destroy(handle_addr as *mut KeyringHandle) };
+        let order = seq_for_destroy.fetch_add(1, Ordering::SeqCst) + 1;
+        destroy_exit_seq_clone.store(order, Ordering::SeqCst);
+        destroy_finished_clone.store(true, Ordering::SeqCst);
+    });
+
+    // Wait until the destroyer thread has entered `keyring_destroy`.
+    {
+        let (lock, cv) = &*destroy_started;
+        let mut guard = lock.lock().expect("destroy_started lock");
+        while !*guard {
+            guard = cv.wait(guard).expect("destroy_started wait");
+        }
+    }
+    assert!(
+        !destroy_finished.load(Ordering::SeqCst),
+        "keyring_destroy must not return while an in-flight wrap_kek callback is still executing"
+    );
+
+    // Release the in-flight `wrap_kek` callback and verify strict drain ordering.
+    pause_gate.release();
+    destroyer.join().expect("destroyer thread join");
+
+    let wrap_order = pause_gate.exit_seq.load(Ordering::SeqCst);
+    let destroy_order = destroy_exit_seq.load(Ordering::SeqCst);
+    assert!(
+        wrap_order > 0 && destroy_order > 0 && wrap_order < destroy_order,
+        "keyring_destroy must strictly finish AFTER the in-flight wrap_kek exits (wrap={wrap_order}, destroy={destroy_order})"
+    );
+    assert_eq!(host.wrap_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(host.unwrap_calls.load(Ordering::SeqCst), 0);
+
+    // Confirm vault owner lock was released cleanly after `keyring_destroy` returned.
+    let fresh_host = MockStrongBoxHost::new(0x6B);
+    let handle_after = create_handle_with_host(vault_dir.path(), &fresh_host, false);
+    // SAFETY: `handle_after` is valid and destroyed once.
+    unsafe { keyring_destroy(handle_after) };
+
     stop_flag.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
     let _ = server_thread.join();

@@ -11,6 +11,27 @@
 //!   [`KeyringGateway::dispatch_data_json`]. `dispatch_wire_request` is never exposed over FFI.
 //! - Panic-safe FFI boundaries (`std::panic::catch_unwind`) and NUL-safe JSON string serialization
 //!   released deterministically with [`keyring_free_string`].
+//! - Single-owner cross-process vault locking via
+//!   [`keyring_core::vault::ExclusiveFileLock::try_acquire_vault_owner`] shared with
+//!   `keyring-daemon` and CLI commands.
+//!
+//! # Threading & Blocking Contract
+//!
+//! - Host callbacks (`wrap_kek`, `unwrap_kek`, `delete_kek`) **may be invoked from any native OS
+//!   thread**, including both the caller thread and internal `keyring-ffi-rt` Tokio worker threads
+//!   (for example, when a background OAuth login completion task persists encrypted tokens).
+//! - Android JNI implementations **must call `AttachCurrentThread`** at callback entry to obtain a
+//!   valid `JNIEnv` and never assume the invoking thread is already attached to the JVM.
+//! - Dart hosts **must not** register isolate-bound synchronous callbacks
+//!   (`Pointer.fromFunction` / `NativeCallable.isolateLocal`), because cross-thread invocation
+//!   from a Tokio worker thread will abort the process; route callbacks through native C/Kotlin
+//!   glue or a thread-safe bridge.
+//! - Host callbacks **must not re-enter any `keyring_*` FFI function** and **must not wait on a
+//!   thread executing [`keyring_destroy`]** (`keyring_destroy` acquires the internal callback gate
+//!   lock while draining in-flight callbacks, so waiting on it deadlocks).
+//! - [`keyring_call_control_json`] and [`keyring_call_data_json`] **block synchronously** until
+//!   network, OAuth, MCP, and vault I/O complete; hosts **must not** call them on a UI main
+//!   thread.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -26,7 +47,9 @@ use keyring_core::config::KeyringConfig;
 use keyring_core::error::{KeyringError, KeyringResult};
 use keyring_core::gateway::KeyringGateway;
 use keyring_core::protocol::{SecurityLevel, WireResponse};
-use keyring_core::vault::{AtomicFileVaultStore, LoadedMasterKey, RootKeyProvider, WrappedKeySlot};
+use keyring_core::vault::{
+    AtomicFileVaultStore, ExclusiveFileLock, LoadedMasterKey, RootKeyProvider, WrappedKeySlot,
+};
 use keyring_core::KEYRING_PROTOCOL_VERSION;
 use keyring_platform::{
     default_platform_provider, CallbackKeyWrapProvider, ANDROID_KEYSTORE_BACKEND_ID,
@@ -115,7 +138,17 @@ pub type KeyringDeleteKekFn = extern "C" fn(user_data: *mut c_void) -> i32;
 /// # Safety contract for hosts
 /// - `user_data` must remain valid (or null if unused by the callbacks) for the entire lifetime of
 ///   the [`KeyringHandle`] returned by [`keyring_create_with_callbacks`] until [`keyring_destroy`]
-///   completes, and must be thread-safe to pass from Tokio worker threads.
+///   completes, and must be thread-safe to pass from any native OS thread.
+/// - `wrap_kek`, `unwrap_kek`, and `delete_kek` may be invoked from **any native OS thread**
+///   (caller threads or internal `keyring-ffi-rt` Tokio worker threads such as background OAuth
+///   completion tasks).
+///   - Android JNI implementations **must call `AttachCurrentThread`** at callback entry rather
+///     than assuming an already-attached thread.
+///   - Dart hosts **must not** use isolate-bound synchronous callbacks
+///     (`Pointer.fromFunction` / `NativeCallable.isolateLocal`), which abort on cross-thread calls.
+///   - Callbacks **must not** re-enter any `keyring_*` FFI function or block waiting on a thread
+///     calling [`keyring_destroy`] (deadlock, because [`keyring_destroy`] drains active callbacks
+///     under the callback gate lock).
 /// - `wrap_kek` and `unwrap_kek` must be valid, non-null C function pointers that remain loaded
 ///   for the lifetime of the [`KeyringHandle`].
 /// - `delete_kek` is optional and may be `None` (`NULL` in C).
@@ -316,8 +349,9 @@ struct FfiConfig {
     /// Optional backend identifier for callback-backed vaults (defaults to `"android-keystore"`).
     #[serde(default)]
     backend_id: Option<String>,
-    /// Optional hardware/OS security tier for callback-backed vaults
-    /// (e.g., `"android_strongbox"`, `"android_tee"`, `"ephemeral_test"`; defaults to `"android_tee"`).
+    /// Hardware/OS security tier for callback-backed vaults (required for
+    /// [`keyring_create_with_callbacks`], e.g., `"android_strongbox"`, `"android_tee"`,
+    /// `"ephemeral_test"`; ignored by [`keyring_create_default`]).
     #[serde(default)]
     security_level: Option<SecurityLevel>,
     /// Optional opt-in allowing `http://127.0.0.1` / `http://[::1]` connector endpoints for local
@@ -330,10 +364,12 @@ struct FfiConfig {
     service_namespace: Option<String>,
 }
 
-/// Opaque embedded handle owning a dedicated Tokio runtime and [`KeyringGateway`].
+/// Opaque embedded handle owning a dedicated Tokio runtime, [`KeyringGateway`], and the
+/// single-owner cross-process vault lock (`<vault_dir>/.daemon.lock`).
 ///
 /// Thread safety: concurrent calls to [`keyring_call_control_json`] and [`keyring_call_data_json`]
-/// on the same handle are safe. The caller must ensure all in-flight calls have returned before
+/// on the same handle are safe (both block synchronously until I/O completes and must never be
+/// called on a UI main thread). The caller must ensure all in-flight calls have returned before
 /// calling [`keyring_destroy`].
 pub struct KeyringHandle {
     runtime: Runtime,
@@ -341,6 +377,9 @@ pub struct KeyringHandle {
     /// Shared lifecycle gate for callback-backed handles; disarmed before runtime shutdown so
     /// detached background tasks can never invoke host callbacks after [`keyring_destroy`] returns.
     callback_gate: Option<Arc<Mutex<bool>>>,
+    /// Single-owner cross-process vault lock (`<vault_dir>/.daemon.lock`), declared **last** so
+    /// destruction always releases ownership only after `gateway` and `runtime` finish teardown.
+    owner_lock: ExclusiveFileLock,
 }
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -530,6 +569,13 @@ fn build_handle(
     provider: Arc<dyn RootKeyProvider>,
     callback_gate: Option<Arc<Mutex<bool>>>,
 ) -> KeyringResult<KeyringHandle> {
+    let owner_lock = ExclusiveFileLock::try_acquire_vault_owner(&vault_dir)?.ok_or_else(|| {
+        KeyringError::VaultUnavailable(
+            "another polyglot-keyring owner (daemon, CLI, or embedded handle) already holds the vault owner lock for this vaultDir"
+                .to_string(),
+        )
+    })?;
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(EMBEDDED_RUNTIME_WORKER_THREADS)
         .thread_name("keyring-ffi-rt")
@@ -550,6 +596,7 @@ fn build_handle(
         runtime,
         gateway,
         callback_gate,
+        owner_lock,
     })
 }
 
@@ -640,6 +687,12 @@ pub extern "C" fn keyring_protocol_version() -> u32 {
 /// Creates a new embedded [`KeyringHandle`] backed by host-provided KEK wrap/unwrap callbacks
 /// (for Android Keystore StrongBox/TEE or custom native keystores).
 ///
+/// Requires `vaultDir` and an explicit `securityLevel` (e.g., `"android_strongbox"`,
+/// `"android_tee"`, `"ephemeral_test"`) in `config_json` so the library never silently claims a
+/// hardware security tier on behalf of the host. Also acquires the shared cross-process vault
+/// owner lock (`<vaultDir>/.daemon.lock`) and fails closed with `vault_unavailable` if another
+/// daemon, CLI command, or embedded handle already owns `vaultDir`.
+///
 /// On success, sets `*out_error_json` (if non-null) to `NULL` and returns a non-null handle owned
 /// by the caller (release via [`keyring_destroy`]).
 /// On failure, returns `NULL` and (if `out_error_json` is non-null) writes a freshly allocated
@@ -649,7 +702,7 @@ pub extern "C" fn keyring_protocol_version() -> u32 {
 /// - `config_json` must be a valid, NUL-terminated UTF-8 C string (or null, which fails cleanly).
 /// - `callbacks` must be null (which fails cleanly) or a properly aligned pointer to a valid
 ///   [`KeyringKeyWrapCallbacks`] whose `user_data` and function pointers remain valid and
-///   thread-safe until [`keyring_destroy`] returns.
+///   thread-safe across arbitrary native OS threads until [`keyring_destroy`] returns.
 /// - `out_error_json` must be null or a properly aligned writable pointer to `*mut c_char`.
 #[no_mangle]
 pub unsafe extern "C" fn keyring_create_with_callbacks(
@@ -667,7 +720,12 @@ pub unsafe extern "C" fn keyring_create_with_callbacks(
             let (user_data, wrap_kek, unwrap_kek, delete_kek) =
                 read_validated_callbacks(callbacks)?;
             let backend_id = resolve_backend_id(cfg.backend_id.as_deref())?;
-            let security_level = cfg.security_level.unwrap_or(SecurityLevel::AndroidTee);
+            let security_level = cfg.security_level.ok_or_else(|| {
+                KeyringError::InvalidRequest(
+                    "config_json securityLevel is required for keyring_create_with_callbacks"
+                        .to_string(),
+                )
+            })?;
 
             let callback_gate = Arc::new(Mutex::new(true));
             let provider: Arc<dyn RootKeyProvider> = Arc::new(FfiCallbackRootKeyProvider::new(
@@ -729,6 +787,9 @@ pub unsafe extern "C" fn keyring_create_default(
 /// Dispatches a Host Control Plane JSON [`keyring_core::protocol::WireRequest`] strictly through
 /// [`KeyringGateway::dispatch_control_json`].
 ///
+/// **Blocking contract:** Blocks the calling thread synchronously until network, OAuth, MCP, and
+/// vault I/O complete; hosts **must not** call this on a UI main thread.
+///
 /// Always returns a freshly allocated UTF-8 JSON [`WireResponse`] string that the caller must
 /// release via [`keyring_free_string`].
 ///
@@ -747,6 +808,9 @@ pub unsafe extern "C" fn keyring_call_control_json(
 
 /// Dispatches an Agent Data Plane JSON [`keyring_core::protocol::WireRequest`] strictly through
 /// [`KeyringGateway::dispatch_data_json`].
+///
+/// **Blocking contract:** Blocks the calling thread synchronously until network, OAuth refresh,
+/// MCP, and vault I/O complete; hosts **must not** call this on a UI main thread.
 ///
 /// Always returns a freshly allocated UTF-8 JSON [`WireResponse`] string that the caller must
 /// release via [`keyring_free_string`]. Control plane operations and `plane:"control"` requests
@@ -786,8 +850,14 @@ pub unsafe extern "C" fn keyring_free_string(ptr: *mut c_char) {
     }));
 }
 
-/// Destroys a [`KeyringHandle`], disarms any host keystore callbacks, and shuts down its embedded
-/// Tokio runtime.
+/// Destroys a [`KeyringHandle`], disarms and drains any in-flight host keystore callbacks, shuts
+/// down its embedded Tokio runtime, and finally releases the cross-process vault owner lock.
+///
+/// Teardown order is strictly:
+/// 1. Lock and disarm `callback_gate` (`*active = false`), draining any active callback.
+/// 2. Drop `gateway`.
+/// 3. Shut down the embedded Tokio runtime (`shutdown_timeout`).
+/// 4. Drop `owner_lock` (`<vault_dir>/.daemon.lock`) last so no new owner can race with teardown.
 ///
 /// Passing a null pointer is a guaranteed safe no-op.
 ///
@@ -795,7 +865,8 @@ pub unsafe extern "C" fn keyring_free_string(ptr: *mut c_char) {
 /// `handle` must either be null or a valid pointer previously returned by
 /// [`keyring_create_with_callbacks`] or [`keyring_create_default`] that has not already been
 /// destroyed, with no concurrent [`keyring_call_control_json`] or [`keyring_call_data_json`]
-/// calls still in flight.
+/// calls still in flight. Host callbacks must not block waiting on the thread calling
+/// `keyring_destroy`.
 #[no_mangle]
 pub unsafe extern "C" fn keyring_destroy(handle: *mut KeyringHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -809,17 +880,25 @@ pub unsafe extern "C" fn keyring_destroy(handle: *mut KeyringHandle) {
             runtime,
             gateway,
             callback_gate,
+            owner_lock,
         } = *boxed;
 
-        // Disarm host callbacks BEFORE runtime teardown so any currently running callback finishes
-        // deterministically and no detached background task can invoke `user_data` after return.
+        // 1. Disarm host callbacks BEFORE runtime teardown so any currently running callback
+        //    finishes deterministically and no detached background task can invoke `user_data`
+        //    after return.
         if let Some(gate) = callback_gate {
             let mut active = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *active = false;
         }
 
+        // 2. Drop gateway prior to runtime shutdown.
         drop(gateway);
+
+        // 3. Drain and shut down the embedded Tokio runtime before relinquishing vault ownership.
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+
+        // 4. Release the single-owner vault lock LAST after runtime teardown completes.
+        drop(owner_lock);
     }));
 }
 
