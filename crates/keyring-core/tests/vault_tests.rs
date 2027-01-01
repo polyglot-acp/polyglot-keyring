@@ -1296,3 +1296,144 @@ fn atomic_file_store_serializes_multiple_independent_store_instances() {
         "cross-process file lock must prevent lost updates across independent store instances"
     );
 }
+
+#[test]
+fn store_secret_if_epoch_rejects_stale_refresh_after_revoke_or_endpoint_change() {
+    let store = Arc::new(InMemoryVaultStore::new());
+    let provider = Arc::new(FixedTestKeyProvider::new("unused", 0x66));
+    let manager = VaultManager::new(
+        Arc::clone(&provider) as Arc<dyn RootKeyProvider>,
+        Arc::clone(&store) as Arc<dyn VaultStore>,
+        KeyringConfig::default(),
+    );
+
+    // Scenario 1: Concurrent revoke advances epoch before delayed refresh commits.
+    let created = manager
+        .upsert_connector(sample_upsert_req(
+            "cas-revoke",
+            "https://old.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert cas-revoke");
+    let epoch_before_revoke = created.connector.config.credential_epoch;
+
+    manager
+        .store_secret_if_epoch(
+            "cas-revoke",
+            epoch_before_revoke,
+            &SecretPayload::OAuthTokens {
+                access_token: "initial-access-token".to_string(),
+                refresh_token: Some("initial-refresh-token".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth.example.com".to_string()),
+                client_id: Some("client-cas".to_string()),
+            },
+            CredentialMetadata {
+                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                has_refresh_token: true,
+                scopes: vec!["read".to_string()],
+                needs_reauth: false,
+            },
+        )
+        .expect("matching epoch write succeeds");
+
+    // User revokes credentials concurrently (advances epoch).
+    manager
+        .clear_credentials("cas-revoke", true)
+        .expect("revoke credentials");
+
+    // Delayed refresh trying to commit under the old epoch MUST be rejected and MUST NOT resurrect credentials.
+    let err = manager
+        .store_secret_if_epoch(
+            "cas-revoke",
+            epoch_before_revoke,
+            &SecretPayload::OAuthTokens {
+                access_token: "stale-refreshed-access-token".to_string(),
+                refresh_token: Some("stale-refreshed-refresh-token".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth.example.com".to_string()),
+                client_id: Some("client-cas".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("stale refresh after revoke must fail");
+    assert_eq!(err.code(), ErrorCode::AuthRequired);
+    assert!(
+        manager
+            .load_secret("cas-revoke")
+            .expect("load after rejected stale write")
+            .is_none(),
+        "revoked credentials must not be resurrected"
+    );
+
+    // Scenario 2: Concurrent endpoint URL change advances epoch before delayed refresh commits.
+    let created2 = manager
+        .upsert_connector(sample_upsert_req(
+            "cas-url",
+            "https://service-a.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert cas-url");
+    let epoch_a = created2.connector.config.credential_epoch;
+    manager
+        .store_secret_if_epoch(
+            "cas-url",
+            epoch_a,
+            &SecretPayload::OAuthTokens {
+                access_token: "service-a-access".to_string(),
+                refresh_token: Some("service-a-refresh".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-a.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-a.example.com".to_string()),
+                client_id: Some("client-a".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("seed service-a token");
+
+    // User changes endpoint URL to service-b (advances epoch and clears credentials).
+    let updated = manager
+        .upsert_connector(sample_upsert_req(
+            "cas-url",
+            "https://service-b.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("change endpoint url");
+    assert!(updated.credentials_invalidated);
+    assert!(updated.connector.config.credential_epoch > epoch_a);
+
+    // Delayed refresh from service-a MUST NOT bind old service-a token to service-b.
+    let err2 = manager
+        .store_secret_if_epoch(
+            "cas-url",
+            epoch_a,
+            &SecretPayload::OAuthTokens {
+                access_token: "service-a-late-refresh".to_string(),
+                refresh_token: None,
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-a.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-a.example.com".to_string()),
+                client_id: Some("client-a".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("stale refresh after URL change must fail");
+    assert_eq!(err2.code(), ErrorCode::AuthRequired);
+    assert!(
+        manager
+            .load_secret("cas-url")
+            .expect("load service-b")
+            .is_none(),
+        "old service-a token must never be bound to service-b"
+    );
+}
