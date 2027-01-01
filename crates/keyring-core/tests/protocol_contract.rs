@@ -62,11 +62,17 @@ fn debug_formatting_never_leaks_secret_values() {
         refresh_token: Some("refresh-token-sentinel-0003".to_string()),
         client_secret: Some("client-secret-sentinel-0004".to_string()),
         token_type: Some("Bearer".to_string()),
+        token_endpoint: Some("https://auth.example.com/token".to_string()),
+        revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
+        issuer: Some("https://auth.example.com".to_string()),
+        client_id: Some("client-sentinel-0005".to_string()),
     };
     let rendered_payload = format!("{payload:?}");
     assert!(!rendered_payload.contains("access-token-sentinel-0002"));
     assert!(!rendered_payload.contains("refresh-token-sentinel-0003"));
     assert!(!rendered_payload.contains("client-secret-sentinel-0004"));
+    assert!(!rendered_payload.contains("https://auth.example.com/token"));
+    assert!(!rendered_payload.contains("client-sentinel-0005"));
 }
 
 #[test]

@@ -7,7 +7,8 @@ pub mod memory_store;
 pub mod traits;
 
 pub use atomic_store::{
-    AtomicFileVaultStore, CATALOG_CACHE_FILE_NAME, VAULT_FILE_NAME, WRAPPED_KEK_FILE_NAME,
+    AtomicFileVaultStore, CATALOG_CACHE_FILE_NAME, VAULT_FILE_NAME, VAULT_LOCK_FILE_NAME,
+    WRAPPED_KEK_FILE_NAME,
 };
 pub use envelope::{
     build_envelope_aad, canonicalize_endpoint_url, seal_secret, unseal_secret,
@@ -16,7 +17,7 @@ pub use envelope::{
 pub use manager::VaultManager;
 pub use memory_store::InMemoryVaultStore;
 pub use traits::{
-    CatalogCacheSnapshot, CredentialMetadata, LoadedMasterKey, MasterKey, RootKeyProvider,
-    SecretPayload, StoredConnectorRecord, VaultSnapshot, VaultStore, WrappedKekRecord,
-    WrappedKeySlot,
+    derive_kek_key_id, CatalogCacheSnapshot, CredentialMetadata, LoadedMasterKey, MasterKey,
+    RootKeyProvider, SecretPayload, StoredConnectorRecord, VaultLockGuard, VaultSnapshot,
+    VaultStore, WrappedKekRecord, WrappedKeySlot,
 };

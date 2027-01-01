@@ -67,22 +67,25 @@ fn callback_provider_roundtrip_and_rotation_after_delete() {
             unwrap_counter.fetch_add(1, Ordering::SeqCst);
             Ok(xor_mask(ciphertext, 0xA5))
         },
-    )
-    .with_key_id("android-kek-1");
+    );
 
     assert_eq!(provider.backend_id(), ANDROID_KEYSTORE_BACKEND_ID);
     assert_eq!(provider.security_level(), SecurityLevel::AndroidStrongbox);
 
     let slot = MemorySlot::default();
+    assert!(provider
+        .load_existing_kek(&slot)
+        .expect("empty slot")
+        .is_none());
     let first = provider.load_or_create_kek(&slot).expect("create kek");
-    assert_eq!(first.key_id, "android-kek-1");
+    assert!(first.key_id.starts_with("kek-"));
     assert_eq!(wrap_calls.load(Ordering::SeqCst), 1);
     assert_eq!(unwrap_calls.load(Ordering::SeqCst), 0);
 
     let saved = slot.snapshot().expect("wrapped record saved");
     assert_eq!(saved.v, WRAPPED_KEK_SCHEMA_VERSION);
     assert_eq!(saved.backend_id, ANDROID_KEYSTORE_BACKEND_ID);
-    assert_eq!(saved.key_id, "android-kek-1");
+    assert_eq!(saved.key_id, first.key_id);
     let wrapped_bytes = STANDARD.decode(&saved.wrapped_b64).expect("valid base64");
     assert_ne!(wrapped_bytes.as_slice(), first.key.as_slice());
 
@@ -217,7 +220,7 @@ fn callback_provider_rejects_backend_mismatch_and_invalid_schema() {
 
 #[test]
 fn ephemeral_memory_provider_concurrent_access_is_consistent() {
-    let provider = Arc::new(EphemeralMemoryProvider::new("ephemeral-concurrent-1"));
+    let provider = Arc::new(EphemeralMemoryProvider::new());
     let slot = Arc::new(MemorySlot::default());
     let thread_count = 8;
     let barrier = Arc::new(Barrier::new(thread_count));
@@ -243,7 +246,7 @@ fn ephemeral_memory_provider_concurrent_access_is_consistent() {
         .collect();
 
     let (first_id, first_key) = &results[0];
-    assert_eq!(first_id, "ephemeral-concurrent-1");
+    assert!(first_id.starts_with("kek-"));
     for (key_id, key) in &results {
         assert_eq!(key_id, first_id);
         assert_eq!(key, first_key);
@@ -291,8 +294,12 @@ fn windows_dpapi_roundtrip_tamper_and_rotation() {
     assert_eq!(provider.security_level(), SecurityLevel::WindowsDpapi);
 
     let slot = MemorySlot::default();
+    assert!(provider
+        .load_existing_kek(&slot)
+        .expect("empty slot")
+        .is_none());
     let first = provider.load_or_create_kek(&slot).expect("dpapi create");
-    assert_eq!(first.key_id, "kek-1");
+    assert!(first.key_id.starts_with("kek-"));
 
     let record = slot.snapshot().expect("dpapi record saved");
     assert_eq!(record.v, WRAPPED_KEK_SCHEMA_VERSION);

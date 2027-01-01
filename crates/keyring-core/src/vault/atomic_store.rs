@@ -1,23 +1,29 @@
 //! Zero-SQLite atomic JSON file persistence backend for `polyglot-keyring`.
 //!
 //! Origin: `ADR 0001` Section 2 (Axis 2 `VaultStore` + `WrappedKeySlot`).
-//! Purpose / invariant: Persists `vault.json`, `kek.wrapped.json`, and `catalog.cache.json`
-//! using unique same-directory `.tmp` files, `sync_all()`, Unix `0o600` permissions, and atomic
-//! rename replacement so crashes never leave torn JSON files or SQLite WAL/freelist residue.
+//! Purpose / invariant:
+//! - Persists `vault.json`, `kek.wrapped.json`, and `catalog.cache.json` using unique
+//!   same-directory `.tmp` files, `sync_all()`, owner-only permissions (Unix `0o600`, Windows
+//!   protected current-user-SID DACL), and atomic rename replacement.
+//! - Serializes multi-process read-modify-write transactions via an OS-enforced exclusive lock
+//!   on `.vault.lock` (`fs2::FileExt::lock_exclusive`) paired with an in-process mutex so neither
+//!   threads nor sibling processes can clobber rotated refresh tokens.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
+use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::error::{KeyringError, KeyringResult};
 use crate::vault::traits::{
-    CatalogCacheSnapshot, VaultSnapshot, VaultStore, WrappedKekRecord, WrappedKeySlot,
+    CatalogCacheSnapshot, VaultLockGuard, VaultSnapshot, VaultStore, WrappedKekRecord,
+    WrappedKeySlot,
 };
 
 /// Persisted vault snapshot filename inside the vault directory.
@@ -29,13 +35,60 @@ pub const WRAPPED_KEK_FILE_NAME: &str = "kek.wrapped.json";
 /// Persisted rebuildable external tool catalog cache filename inside the vault directory.
 pub const CATALOG_CACHE_FILE_NAME: &str = "catalog.cache.json";
 
+/// Cross-process lockfile protecting read-modify-write vault transactions.
+pub const VAULT_LOCK_FILE_NAME: &str = ".vault.lock";
+
 /// Supported schema version for persisted snapshot files.
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+/// Lightweight owned in-process mutex guard that works cleanly in both sync and async contexts.
+struct OwnedLocalLock {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl OwnedLocalLock {
+    fn acquire(state: Arc<(Mutex<bool>, Condvar)>) -> KeyringResult<Self> {
+        let mut locked = state
+            .0
+            .lock()
+            .map_err(|_| KeyringError::VaultStorage("atomic store mutex poisoned".into()))?;
+        while *locked {
+            locked = state
+                .1
+                .wait(locked)
+                .map_err(|_| KeyringError::VaultStorage("atomic store mutex poisoned".into()))?;
+        }
+        *locked = true;
+        drop(locked);
+        Ok(Self { state })
+    }
+}
+
+impl Drop for OwnedLocalLock {
+    fn drop(&mut self) {
+        if let Ok(mut locked) = self.state.0.lock() {
+            *locked = false;
+            self.state.1.notify_one();
+        }
+    }
+}
+
+/// Holds both the in-process lock guard and the OS cross-process exclusive file lock.
+struct CrossProcessLockGuard {
+    lock_file: File,
+    _thread_guard: OwnedLocalLock,
+}
+
+impl Drop for CrossProcessLockGuard {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.lock_file);
+    }
+}
 
 /// Atomic file-backed implementation of [`VaultStore`] and [`WrappedKeySlot`].
 pub struct AtomicFileVaultStore {
     dir: PathBuf,
-    io_lock: Mutex<()>,
+    process_lock: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl std::fmt::Debug for AtomicFileVaultStore {
@@ -51,7 +104,7 @@ impl AtomicFileVaultStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            io_lock: Mutex::new(()),
+            process_lock: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
@@ -73,6 +126,11 @@ impl AtomicFileVaultStore {
     /// Returns the full path to `catalog.cache.json`.
     pub fn catalog_cache_path(&self) -> PathBuf {
         self.dir.join(CATALOG_CACHE_FILE_NAME)
+    }
+
+    /// Returns the full path to `.vault.lock`.
+    pub fn lock_file_path(&self) -> PathBuf {
+        self.dir.join(VAULT_LOCK_FILE_NAME)
     }
 
     fn read_json_optional<T: DeserializeOwned>(&self, path: &Path) -> KeyringResult<Option<T>> {
@@ -97,8 +155,6 @@ impl AtomicFileVaultStore {
     }
 
     fn write_json_atomic<T: Serialize>(&self, path: &Path, value: &T) -> KeyringResult<()> {
-        let _guard = self.lock_io()?;
-
         fs::create_dir_all(&self.dir).map_err(|err| {
             KeyringError::VaultStorage(format!("failed to create vault directory: {err}"))
         })?;
@@ -119,7 +175,7 @@ impl AtomicFileVaultStore {
             let mut file = create_restricted_temp_file(&tmp_path)?;
             file.write_all(&serialized)?;
             file.sync_all()?;
-            // Explicitly drop before rename so Windows does not hold an open handle.
+            // Explicitly drop before ACL hardening and rename so Windows does not hold a handle.
             drop(file);
             enforce_owner_only_permissions(&tmp_path)?;
             fs::rename(&tmp_path, path)?;
@@ -135,12 +191,6 @@ impl AtomicFileVaultStore {
         }
 
         Ok(())
-    }
-
-    fn lock_io(&self) -> KeyringResult<std::sync::MutexGuard<'_, ()>> {
-        self.io_lock
-            .lock()
-            .map_err(|_| KeyringError::VaultStorage("atomic store lock poisoned".into()))
     }
 }
 
@@ -160,11 +210,171 @@ fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        enforce_windows_current_user_dacl(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
+        Ok(())
     }
+}
+
+#[cfg(windows)]
+fn enforce_windows_current_user_dacl(path: &Path) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
+        HLOCAL,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by `OpenProcessToken`.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMemGuard(HLOCAL);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by Win32 security conversion APIs.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    // 1. Query current process token user SID.
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; `token` receives the opened handle.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: Passing null buffer queries the required byte length into `needed`.
+    let _ = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    // SAFETY: `GetLastError` reads the calling thread's error slot.
+    let probe_err = unsafe { GetLastError() };
+    if probe_err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+        return Err(std::io::Error::from_raw_os_error(probe_err as i32));
+    }
+
+    let mut token_buf = vec![0u8; needed as usize];
+    // SAFETY: `token_buf` is allocated with `needed` bytes for `TOKEN_USER`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            token_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` prefix inside `token_buf`.
+    let user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    let mut sid_wstr: *mut u16 = ptr::null_mut();
+    // SAFETY: `user_sid` is a valid PSID from `GetTokenInformation`.
+    let converted = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_wstr) };
+    if converted == 0 || sid_wstr.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sid_guard = LocalMemGuard(sid_wstr as HLOCAL);
+
+    // Measure NUL-terminated UTF-16 SID string.
+    let mut sid_len = 0usize;
+    // SAFETY: `ConvertSidToStringSidW` guarantees a NUL-terminated UTF-16 buffer.
+    while unsafe { *sid_wstr.add(sid_len) } != 0 {
+        sid_len += 1;
+    }
+    // SAFETY: Slice covers `sid_len` valid UTF-16 code units.
+    let sid_str =
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) });
+
+    // 2. Build a protected DACL granting Full Access ONLY to the current user SID.
+    let sddl = format!("D:P(A;;FA;;;{sid_str})");
+    let sddl_wide: Vec<u16> = OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut sec_desc: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sec_desc` is freed by `LocalMemGuard`.
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sec_desc,
+            ptr::null_mut(),
+        )
+    };
+    if sd_ok == 0 || sec_desc.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMemGuard(sec_desc as HLOCAL);
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    // SAFETY: `sec_desc` is a valid security descriptor created above.
+    let got_dacl = unsafe {
+        GetSecurityDescriptorDacl(sec_desc, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    };
+    if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // 3. Apply the protected DACL to the file path.
+    let mut path_wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `path_wide` is NUL-terminated UTF-16 and `dacl` points inside live `sec_desc`.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            path_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+
     Ok(())
 }
 
@@ -183,7 +393,6 @@ fn sync_directory_best_effort(dir: &Path) {
 
 impl WrappedKeySlot for AtomicFileVaultStore {
     fn load_wrapped_kek(&self) -> KeyringResult<Option<WrappedKekRecord>> {
-        let _guard = self.lock_io()?;
         let record: Option<WrappedKekRecord> = self.read_json_optional(&self.wrapped_kek_path())?;
         if let Some(ref rec) = record {
             if rec.v != SUPPORTED_SCHEMA_VERSION {
@@ -207,7 +416,6 @@ impl WrappedKeySlot for AtomicFileVaultStore {
     }
 
     fn delete_wrapped_kek(&self) -> KeyringResult<()> {
-        let _guard = self.lock_io()?;
         match fs::remove_file(self.wrapped_kek_path()) {
             Ok(()) => {
                 sync_directory_best_effort(&self.dir);
@@ -222,8 +430,36 @@ impl WrappedKeySlot for AtomicFileVaultStore {
 }
 
 impl VaultStore for AtomicFileVaultStore {
+    fn lock_exclusive(&self) -> KeyringResult<VaultLockGuard> {
+        let thread_guard = OwnedLocalLock::acquire(Arc::clone(&self.process_lock))?;
+
+        fs::create_dir_all(&self.dir).map_err(|err| {
+            KeyringError::VaultStorage(format!("failed to create vault directory for lock: {err}"))
+        })?;
+
+        let lock_path = self.lock_file_path();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock_file = opts.open(&lock_path).map_err(|err| {
+            KeyringError::VaultStorage(format!("failed to open vault lockfile: {err}"))
+        })?;
+
+        FileExt::lock_exclusive(&lock_file).map_err(|err| {
+            KeyringError::VaultStorage(format!("failed to acquire cross-process vault lock: {err}"))
+        })?;
+
+        Ok(Box::new(CrossProcessLockGuard {
+            lock_file,
+            _thread_guard: thread_guard,
+        }))
+    }
+
     fn load_vault(&self) -> KeyringResult<VaultSnapshot> {
-        let _guard = self.lock_io()?;
         let Some(snapshot) = self.read_json_optional::<VaultSnapshot>(&self.vault_path())? else {
             return Ok(VaultSnapshot::default());
         };
@@ -247,7 +483,6 @@ impl VaultStore for AtomicFileVaultStore {
     }
 
     fn load_catalog_cache(&self) -> KeyringResult<CatalogCacheSnapshot> {
-        let _guard = self.lock_io()?;
         let Some(cache) =
             self.read_json_optional::<CatalogCacheSnapshot>(&self.catalog_cache_path())?
         else {

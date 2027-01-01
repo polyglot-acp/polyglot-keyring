@@ -2,8 +2,8 @@
 //!
 //! Stores a single 32-byte local KEK inside the user's default D-Bus Secret Service collection
 //! (e.g. GNOME Keyring / KWallet) over a Diffie-Hellman encrypted session (`EncryptionType::Dh`).
-//! Strictly fails closed with [`KeyringError::VaultUnavailable`] when D-Bus or the default
-//! collection is unavailable or locked; never falls back to plaintext storage or ephemeral memory.
+//! Derives `key_id` deterministically from the KEK fingerprint and strictly fails closed with
+//! [`KeyringError::VaultUnavailable`] when D-Bus or the default collection is unavailable/locked.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -17,7 +17,7 @@ use secret_service::{EncryptionType, SecretService};
 
 use crate::{
     decode_master_key_bytes, generate_master_key, normalize_namespace, DEFAULT_ACCOUNT_NAME,
-    DEFAULT_KEY_ID, DEFAULT_SERVICE_NAMESPACE,
+    DEFAULT_SERVICE_NAMESPACE,
 };
 
 /// Stable backend identifier for the Linux D-Bus Secret Service root trust provider.
@@ -33,7 +33,6 @@ const SECRET_CONTENT_TYPE: &str = "application/octet-stream";
 pub struct LinuxSecretServiceProvider {
     service: String,
     account: String,
-    key_id: String,
     op_lock: Mutex<()>,
 }
 
@@ -43,7 +42,6 @@ impl fmt::Debug for LinuxSecretServiceProvider {
             .field("backend_id", &LINUX_SECRET_SERVICE_BACKEND_ID)
             .field("service", &self.service)
             .field("account", &self.account)
-            .field("key_id", &self.key_id)
             .finish()
     }
 }
@@ -61,7 +59,6 @@ impl LinuxSecretServiceProvider {
         Self {
             service: service.into(),
             account: account.into(),
-            key_id: DEFAULT_KEY_ID.to_string(),
             op_lock: Mutex::new(()),
         }
     }
@@ -72,31 +69,13 @@ impl LinuxSecretServiceProvider {
         Self::new(normalize_namespace(namespace), DEFAULT_ACCOUNT_NAME)
     }
 
-    /// Overrides the KEK generation identifier reported in [`LoadedMasterKey::key_id`].
-    #[must_use]
-    pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
-        self.key_id = key_id.into();
-        self
-    }
-}
-
-impl RootKeyProvider for LinuxSecretServiceProvider {
-    fn backend_id(&self) -> &'static str {
-        LINUX_SECRET_SERVICE_BACKEND_ID
-    }
-
-    fn security_level(&self) -> SecurityLevel {
-        SecurityLevel::LinuxSecretService
-    }
-
-    fn load_or_create_kek(&self, _slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey> {
+    fn load_inner(&self, create_if_missing: bool) -> KeyringResult<Option<LoadedMasterKey>> {
         let _guard = self.op_lock.lock().map_err(|_| {
             KeyringError::VaultUnavailable("Linux Secret Service provider lock poisoned".into())
         })?;
 
         let service = self.service.clone();
         let account = self.account.clone();
-        let key_id = self.key_id.clone();
 
         run_secret_service(move || async move {
             let ss = SecretService::connect(EncryptionType::Dh)
@@ -168,7 +147,11 @@ impl RootKeyProvider for LinuxSecretServiceProvider {
                     ))
                 })?;
                 let key = decode_master_key_bytes(raw, LINUX_SECRET_SERVICE_BACKEND_ID)?;
-                return Ok(LoadedMasterKey { key_id, key });
+                return Ok(Some(LoadedMasterKey::from_key(key)));
+            }
+
+            if !create_if_missing {
+                return Ok(None);
             }
 
             let key = generate_master_key();
@@ -182,7 +165,32 @@ impl RootKeyProvider for LinuxSecretServiceProvider {
                     ))
                 })?;
 
-            Ok(LoadedMasterKey { key_id, key })
+            Ok(Some(LoadedMasterKey::from_key(key)))
+        })
+    }
+}
+
+impl RootKeyProvider for LinuxSecretServiceProvider {
+    fn backend_id(&self) -> &'static str {
+        LINUX_SECRET_SERVICE_BACKEND_ID
+    }
+
+    fn security_level(&self) -> SecurityLevel {
+        SecurityLevel::LinuxSecretService
+    }
+
+    fn load_existing_kek(
+        &self,
+        _slot: &dyn WrappedKeySlot,
+    ) -> KeyringResult<Option<LoadedMasterKey>> {
+        self.load_inner(false)
+    }
+
+    fn load_or_create_kek(&self, _slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey> {
+        self.load_inner(true)?.ok_or_else(|| {
+            KeyringError::VaultUnavailable(
+                "Linux Secret Service failed to create master KEK".into(),
+            )
         })
     }
 
