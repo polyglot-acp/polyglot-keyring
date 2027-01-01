@@ -7,7 +7,7 @@ Owns:
 - `envelope.rs`: Endpoint URL validation & canonicalization (`canonicalize_endpoint_url`), length-prefixed AAD construction (`build_envelope_aad`), and pure-Rust AES-256-GCM envelope crypto (`seal_secret`, `unseal_secret`).
 - `atomic_store.rs`: Zero-SQLite `AtomicFileVaultStore` persisting `vault.json`, `kek.wrapped.json`, and `catalog.cache.json` via same-directory `.tmp` + `sync_all()` + Unix `0o600` + atomic `rename`.
 - `memory_store.rs`: Deterministic `InMemoryVaultStore` with one-shot write fault injection (`fail_next_vault_write`, `fail_next_kek_write`, `fail_next_catalog_write`) for crash-recovery testing.
-- `manager.rs`: Synchronized `VaultManager` coordinating fail-closed `vault_status`, connector CRUD, URL-change epoch advancement & automatic credential/catalog invalidation, secret seal/unseal, revocation-oriented `clear_credentials`, and catalog cache management.
+- `manager.rs`: Synchronized `VaultManager` coordinating fail-closed `vault_status`, connector CRUD, URL-change epoch advancement & automatic credential/catalog invalidation, epoch-guarded secret seal/unseal (`store_secret_if_epoch` for refresh, `install_secret_if_epoch` for fresh/re-login credentials advancing `credential_epoch`), revocation-oriented `clear_credentials`, and catalog cache management.
 - `mod.rs`: Public module facade re-exporting all vault contracts, crypto helpers, stores, and `VaultManager`.
 
 ### Explicitly Excluded

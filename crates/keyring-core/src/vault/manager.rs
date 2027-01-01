@@ -248,29 +248,34 @@ impl VaultManager {
         Ok(build_connector_summary(&updated, &catalog, now))
     }
 
-    /// Encrypts and persists `payload` for connector `id` bound via AAD to
-    /// `(v1, alg, key_id, connector_id, canonical_endpoint_url, credential_epoch)`.
+    /// Installs a brand-new credential (fresh/re-login OAuth authorization or newly entered API key)
+    /// after atomically verifying `expected_epoch` inside `.vault.lock`, and **advances
+    /// `credential_epoch += 1`** before sealing the new envelope.
     ///
-    /// For interactive credential installation (`set_api_key`, fresh OAuth authorization completion)
-    /// where the caller intentionally writes under the connector's current epoch. Background/on-demand
-    /// token refresh MUST use [`Self::store_secret_if_epoch`] to prevent stale refresh results from
-    /// resurrecting revoked credentials or binding old tokens to a newly changed endpoint URL.
-    pub fn store_secret(
+    /// Advancing `credential_epoch` on fresh credential installation guarantees:
+    /// 1. If the connector's `endpoint_url` changed or credentials were revoked while an interactive
+    ///    OAuth login was in flight, the stale login callback (`expected_epoch != current_epoch`)
+    ///    is rejected instead of binding service A's token to service B.
+    /// 2. If a user re-authenticates within the same epoch while a previous account's refresh was
+    ///    in flight, advancing the epoch causes the delayed old refresh (`store_secret_if_epoch`)
+    ///    to fail closed instead of clobbering the newly installed login credentials.
+    pub fn install_secret_if_epoch(
         &self,
         id: &str,
+        expected_epoch: u64,
         payload: &SecretPayload,
         meta: CredentialMetadata,
     ) -> KeyringResult<ConnectorSummary> {
-        self.store_secret_inner(id, None, payload, meta)
+        self.store_secret_inner(id, expected_epoch, true, payload, meta)
     }
 
     /// Atomically verifies that connector `id` is still at `expected_epoch` inside the
-    /// cross-process `.vault.lock` critical section before sealing and persisting `payload`.
+    /// cross-process `.vault.lock` critical section before sealing and persisting a refreshed
+    /// credential `payload` under the same epoch.
     ///
-    /// If a concurrent revoke (`clear_credentials`) or endpoint URL / auth mode change advanced
-    /// `credential_epoch`, this refuses the stale write with [`KeyringError::AuthRequired`] so
-    /// delayed refresh responses can never resurrect revoked credentials or bind old tokens to a
-    /// new endpoint.
+    /// If a concurrent revoke (`clear_credentials`), fresh re-login (`install_secret_if_epoch`),
+    /// or endpoint URL / auth mode change advanced `credential_epoch`, this refuses the stale
+    /// refresh write with [`KeyringError::AuthRequired`].
     pub fn store_secret_if_epoch(
         &self,
         id: &str,
@@ -278,13 +283,14 @@ impl VaultManager {
         payload: &SecretPayload,
         meta: CredentialMetadata,
     ) -> KeyringResult<ConnectorSummary> {
-        self.store_secret_inner(id, Some(expected_epoch), payload, meta)
+        self.store_secret_inner(id, expected_epoch, false, payload, meta)
     }
 
     fn store_secret_inner(
         &self,
         id: &str,
-        expected_epoch: Option<u64>,
+        expected_epoch: u64,
+        advance_epoch: bool,
         payload: &SecretPayload,
         meta: CredentialMetadata,
     ) -> KeyringResult<ConnectorSummary> {
@@ -296,16 +302,14 @@ impl VaultManager {
             return Err(KeyringError::ConnectorNotFound(id.to_string()));
         };
 
-        if let Some(expected) = expected_epoch {
-            if existing.config.credential_epoch != expected {
-                return Err(KeyringError::AuthRequired {
-                    connector_id: id.to_string(),
-                    reason: format!(
-                        "credential epoch advanced concurrently (expected {expected}, current {}); refusing stale credential write",
-                        existing.config.credential_epoch
-                    ),
-                });
-            }
+        if existing.config.credential_epoch != expected_epoch {
+            return Err(KeyringError::AuthRequired {
+                connector_id: id.to_string(),
+                reason: format!(
+                    "credential epoch advanced concurrently (expected {expected_epoch}, current {}); refusing stale credential write",
+                    existing.config.credential_epoch
+                ),
+            });
         }
 
         match (existing.config.auth_mode, payload) {
@@ -350,16 +354,29 @@ impl VaultManager {
             .get_mut(id)
             .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
 
+        let target_epoch = if advance_epoch {
+            record
+                .config
+                .credential_epoch
+                .checked_add(1)
+                .ok_or_else(|| {
+                    KeyringError::VaultStorage("credential_epoch overflow".to_string())
+                })?
+        } else {
+            record.config.credential_epoch
+        };
+
         let aad = build_envelope_aad(
             &record.config.id,
             &record.config.endpoint_url,
-            record.config.credential_epoch,
+            target_epoch,
             ENVELOPE_ALG_AES_256_GCM,
             &kek.key_id,
         );
         let envelope = seal_secret(&kek, &aad, payload)?;
 
         let now = Utc::now();
+        record.config.credential_epoch = target_epoch;
         record.secret_envelope = Some(envelope);
         record.credential_meta = meta;
         record.config.updated_at = now;
@@ -367,6 +384,22 @@ impl VaultManager {
 
         self.store.save_vault(&snapshot)?;
         Ok(build_connector_summary(&updated, &catalog, now))
+    }
+
+    /// Marks connector `id` as needing interactive re-authorization (`needs_reauth = true`) without
+    /// destroying its connector configuration, provided `expected_epoch` still matches.
+    pub fn mark_needs_reauth_if_epoch(&self, id: &str, expected_epoch: u64) -> KeyringResult<()> {
+        let _guard = self.acquire_lock()?;
+        let mut snapshot = self.store.load_vault()?;
+        let Some(record) = snapshot.connectors.get_mut(id) else {
+            return Err(KeyringError::ConnectorNotFound(id.to_string()));
+        };
+        if record.config.credential_epoch != expected_epoch {
+            return Ok(());
+        }
+        record.credential_meta.needs_reauth = true;
+        record.config.updated_at = Utc::now();
+        self.store.save_vault(&snapshot)
     }
 
     /// Loads and decrypts the stored secret payload for connector `id`, returning `Ok(None)` when

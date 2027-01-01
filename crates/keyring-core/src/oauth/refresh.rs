@@ -338,6 +338,8 @@ impl SingleFlightRefresher {
             RefreshTrigger::Unauthorized { .. } => MAX_UNAUTHORIZED_FLIGHT_ATTEMPTS,
         };
 
+        let mut observed_actual_refresh = false;
+
         for attempt in 0..max_attempts {
             let (outcome, flight_performed_refresh) = self
                 .run_single_attempt(
@@ -348,6 +350,10 @@ impl SingleFlightRefresher {
                     Arc::clone(&persist_updated),
                 )
                 .await?;
+
+            if flight_performed_refresh {
+                observed_actual_refresh = true;
+            }
 
             let returned_rejected_token = match &ctx.trigger {
                 RefreshTrigger::ExpiringSoon => false,
@@ -360,20 +366,27 @@ impl SingleFlightRefresher {
                 return Ok(outcome);
             }
 
-            // If an upstream refresh already executed and still returned the rejected token, or
-            // if we exhausted the bounded re-attempt budget, fail closed with AuthRequired.
-            if flight_performed_refresh || attempt + 1 >= max_attempts {
+            // Distinguish:
+            // - An actual upstream refresh ran yet still yielded the rejected token -> AuthRequired.
+            // - Budget exhausted solely by joining concurrent non-refreshing flights (no upstream
+            //   refresh ever executed) -> retryable OAuth error so gateway never wipes a valid login.
+            if observed_actual_refresh {
                 return Err(KeyringError::AuthRequired {
                     connector_id: ctx.connector_id.to_string(),
-                    reason: "OAuth refresh did not yield a fresh access token after 401; interactive re-authorization required".to_string(),
+                    reason: "OAuth refresh executed upstream but still yielded the rejected access token after 401; interactive re-authorization required".to_string(),
                 });
+            }
+
+            if attempt + 1 >= max_attempts {
+                return Err(KeyringError::OAuth(
+                    "OAuth 401 refresh contended with concurrent non-refreshing flights and exhausted retry budget without executing an upstream refresh; retry request".to_string(),
+                ));
             }
         }
 
-        Err(KeyringError::AuthRequired {
-            connector_id: ctx.connector_id.to_string(),
-            reason: "OAuth refresh attempt budget exhausted after 401; interactive re-authorization required".to_string(),
-        })
+        Err(KeyringError::OAuth(
+            "OAuth 401 refresh retry budget exhausted without executing an upstream refresh; retry request".to_string(),
+        ))
     }
 
     async fn run_single_attempt<LoadFn, LoadFut, RefreshFn, RefreshFut, PersistFn, PersistFut>(
@@ -642,4 +655,157 @@ where
         credential: updated,
         performed_refresh: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+
+    fn sample_cred(token: &str) -> RefreshableCredential {
+        RefreshableCredential {
+            credential_epoch: 1,
+            access_token: token.to_string(),
+            refresh_token: Some("rt-valid".to_string()),
+            expires_at: Some(Utc::now() + ChronoDuration::minutes(30)),
+            token_endpoint: "https://auth.example.com/token".to_string(),
+            client_id: "client-1".to_string(),
+            client_secret: None,
+            token_endpoint_auth_method: Some("none".to_string()),
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+            scopes: vec!["read".to_string()],
+            token_type: "Bearer".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthorized_joining_two_non_refreshing_flights_returns_retryable_oauth_error() {
+        let refresher = Arc::new(SingleFlightRefresher::new());
+        let stale_cred = sample_cred("stale-token-x");
+
+        // Pre-seed two back-to-back non-refreshing flights (simulating two ExpiringSoon leaders
+        // that never refresh because the token clock is not expiring).
+        let (tx1, rx1) = watch::channel(None);
+        let (tx2, rx2) = watch::channel(None);
+        {
+            let mut map = refresher.flights.lock().expect("flights lock");
+            map.insert(
+                "conn-1".to_string(),
+                InFlightEntry {
+                    flight_id: 101,
+                    expected_epoch: 1,
+                    rx: rx1,
+                },
+            );
+        }
+
+        let refresher_b = Arc::clone(&refresher);
+        let b_handle = tokio::spawn(async move {
+            refresher_b
+                .refresh_if_needed(
+                    RefreshContext {
+                        connector_id: "conn-1",
+                        expected_epoch: 1,
+                        trigger: RefreshTrigger::Unauthorized {
+                            rejected_access_token: Zeroizing::new("stale-token-x".to_string()),
+                        },
+                        now: Utc::now(),
+                    },
+                    Duration::from_secs(60),
+                    || async { panic!("B should join pre-seeded flights 1 and 2, never lead") },
+                    |_| async { panic!("no upstream refresh should run") },
+                    |_| async { Ok(()) },
+                )
+                .await
+        });
+
+        // Wait deterministically until B holds a receiver clone on flight 1 (receiver_count >= 2:
+        // one in the map and one cloned by B).
+        while tx1.receiver_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // Atomically swap flight 1 -> flight 2 BEFORE notifying flight 1 so B's second attempt is
+        // 100% guaranteed to join non-refreshing flight 2 with zero race conditions.
+        {
+            let mut map = refresher.flights.lock().expect("flights lock");
+            map.insert(
+                "conn-1".to_string(),
+                InFlightEntry {
+                    flight_id: 102,
+                    expected_epoch: 1,
+                    rx: rx2,
+                },
+            );
+        }
+
+        tx1.send(Some(Ok(FlightOutput {
+            credential: stale_cred.clone(),
+            performed_refresh: false,
+        })))
+        .expect("send flight 1");
+
+        // Wait deterministically until B joins flight 2.
+        while tx2.receiver_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        {
+            let mut map = refresher.flights.lock().expect("flights lock");
+            map.remove("conn-1");
+        }
+
+        tx2.send(Some(Ok(FlightOutput {
+            credential: stale_cred,
+            performed_refresh: false,
+        })))
+        .expect("send flight 2");
+
+        let err = b_handle
+            .await
+            .expect("join b")
+            .expect_err("must error when both joined flights returned rejected token");
+        assert_eq!(
+            err.code(),
+            ErrorCode::OAuthError,
+            "never-refreshed retry exhaustion MUST return retryable OAuthError, NOT AuthRequired"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_after_actual_refresh_returning_same_token_returns_auth_required() {
+        let refresher = SingleFlightRefresher::new();
+        let stale_cred = sample_cred("stuck-token-y");
+        let cred_for_load = stale_cred.clone();
+
+        let err = refresher
+            .refresh_if_needed(
+                RefreshContext {
+                    connector_id: "conn-2",
+                    expected_epoch: 1,
+                    trigger: RefreshTrigger::Unauthorized {
+                        rejected_access_token: Zeroizing::new("stuck-token-y".to_string()),
+                    },
+                    now: Utc::now(),
+                },
+                Duration::from_secs(60),
+                move || {
+                    let c = cred_for_load.clone();
+                    async move { Ok(c) }
+                },
+                |_| async {
+                    Ok(OAuthTokenGrant {
+                        access_token: "stuck-token-y".to_string(),
+                        refresh_token: Some("rt-2".to_string()),
+                        expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                        scopes: vec!["read".to_string()],
+                        token_type: "Bearer".to_string(),
+                    })
+                },
+                |_| async { Ok(()) },
+            )
+            .await
+            .expect_err("upstream refresh returning identical rejected token must fail");
+        assert_eq!(err.code(), ErrorCode::AuthRequired);
+    }
 }

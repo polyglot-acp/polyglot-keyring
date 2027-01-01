@@ -147,6 +147,7 @@ pub struct CredentialMetadata {
 /// Plaintext secret payload serialized ONLY inside an AES-256-GCM [`SecretEnvelope`].
 ///
 /// Automatically zeroized on drop and redacted in `Debug`.
+#[allow(clippy::large_enum_variant)] // Ephemeral unsealed payload held briefly on stack, never stored in bulk collections.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretPayload {
@@ -181,6 +182,13 @@ pub enum SecretPayload {
         /// OAuth `client_id` obtained via DCR or static config (authenticated inside ciphertext).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
+        /// Token endpoint authentication method (`"client_secret_basic"`, `"client_secret_post"`, or `"none"`),
+        /// authenticated inside ciphertext so restarts preserve Basic auth for refresh and revocation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_endpoint_auth_method: Option<String>,
+        /// RFC 8707 canonical `resource` indicator bound during authorization and reused on refresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
     },
 }
 
@@ -196,6 +204,8 @@ impl std::fmt::Debug for SecretPayload {
                 revocation_endpoint,
                 issuer,
                 client_id,
+                token_endpoint_auth_method,
+                resource,
                 ..
             } => f
                 .debug_struct("SecretPayload::OAuthTokens")
@@ -207,6 +217,8 @@ impl std::fmt::Debug for SecretPayload {
                 .field("has_revocation_endpoint", &revocation_endpoint.is_some())
                 .field("has_issuer", &issuer.is_some())
                 .field("has_client_id", &client_id.is_some())
+                .field("token_endpoint_auth_method", token_endpoint_auth_method)
+                .field("has_resource", &resource.is_some())
                 .finish(),
         }
     }

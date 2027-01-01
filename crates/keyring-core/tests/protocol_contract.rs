@@ -66,6 +66,8 @@ fn debug_formatting_never_leaks_secret_values() {
         revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
         issuer: Some("https://auth.example.com".to_string()),
         client_id: Some("client-sentinel-0005".to_string()),
+        token_endpoint_auth_method: Some("client_secret_basic".to_string()),
+        resource: Some("https://mcp.example.com/mcp".to_string()),
     };
     let rendered_payload = format!("{payload:?}");
     assert!(!rendered_payload.contains("access-token-sentinel-0002"));
