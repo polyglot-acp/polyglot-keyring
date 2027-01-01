@@ -3,17 +3,20 @@
 ## Domain Scope & Admission Boundary
 
 Owns:
-- `traits.rs`: Frozen two-axis provider traits (`RootKeyProvider`, `WrappedKeySlot`, `VaultStore`, `SecretPayload`, `VaultSnapshot`).
-- AES-256-GCM + AAD(`connector_id | canonical_endpoint_url | credential_epoch`) envelope encryption/decryption (Track 1A).
-- `AtomicFileVaultStore` (zero-SQLite `.tmp` + `fsync` + `0600`/ACL + atomic `rename`) and `InMemoryVaultStore` (Track 1A).
-- Connector CRUD state transitions including endpoint URL canonicalization and automatic epoch advancement / credential invalidation on URL change (Track 1A).
+- `traits.rs`: Frozen two-axis provider traits (`RootKeyProvider`, `WrappedKeySlot`, `VaultStore`, `SecretPayload`, `VaultSnapshot`, `CatalogCacheSnapshot`).
+- `envelope.rs`: Endpoint URL validation & canonicalization (`canonicalize_endpoint_url`), length-prefixed AAD construction (`build_envelope_aad`), and pure-Rust AES-256-GCM envelope crypto (`seal_secret`, `unseal_secret`).
+- `atomic_store.rs`: Zero-SQLite `AtomicFileVaultStore` persisting `vault.json`, `kek.wrapped.json`, and `catalog.cache.json` via same-directory `.tmp` + `sync_all()` + Unix `0o600` + atomic `rename`.
+- `memory_store.rs`: Deterministic `InMemoryVaultStore` with one-shot write fault injection (`fail_next_vault_write`, `fail_next_kek_write`, `fail_next_catalog_write`) for crash-recovery testing.
+- `manager.rs`: Synchronized `VaultManager` coordinating fail-closed `vault_status`, connector CRUD, URL-change epoch advancement & automatic credential/catalog invalidation, secret seal/unseal, revocation-oriented `clear_credentials`, and catalog cache management.
+- `mod.rs`: Public module facade re-exporting all vault contracts, crypto helpers, stores, and `VaultManager`.
 
 ### Explicitly Excluded
 
 - **No OS/hardware keystore APIs** (those live in `keyring-platform` or FFI host callbacks).
 - **No network/HTTP/OAuth logic.**
+- **No embedded SQLite or plaintext credential persistence.**
 
 ## Upstream / Downstream Map
 
 - **Upstream callers:** `gateway`, `oauth`, `keyring-platform` (implements `RootKeyProvider`), `keyring-daemon`, `keyring-ffi`.
-- **Downstream callees:** `aes-gcm`, `zeroize`, `rand`, `base64`, `url`.
+- **Downstream callees:** `aes-gcm`, `zeroize`, `rand`, `base64`, `url`, `uuid`, `chrono`, `serde`, `serde_json`.
