@@ -80,6 +80,7 @@ struct MockServerState {
     active_refresh_token: Mutex<String>,
     expected_basic_auth: Mutex<String>,
     refresh_count: AtomicUsize,
+    initialize_count: AtomicUsize,
     refresh_resources: Mutex<Vec<Option<String>>>,
     refresh_auth_headers: Mutex<Vec<Option<String>>>,
     revoke_calls: Mutex<Vec<(Option<String>, String)>>,
@@ -351,23 +352,26 @@ async fn handle_http_conn(mut stream: TcpStream, base_url: String, state: Arc<Mo
                 let id = rpc.get("id").cloned().unwrap_or(Value::Null);
                 let rpc_method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
                 match rpc_method {
-                    "initialize" => (
-                        "200 OK",
-                        vec![
-                            "Content-Type: application/json".to_string(),
-                            "Mcp-Session-Id: sess-mock-1".to_string(),
-                        ],
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "protocolVersion": "2025-06-18",
-                                "capabilities": { "tools": {} },
-                                "serverInfo": { "name": "generic-mock-mcp", "version": "1.0.0" }
-                            }
-                        })
-                        .to_string(),
-                    ),
+                    "initialize" => {
+                        state.initialize_count.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            vec![
+                                "Content-Type: application/json".to_string(),
+                                "Mcp-Session-Id: sess-mock-1".to_string(),
+                            ],
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "generic-mock-mcp", "version": "1.0.0" }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
                     "notifications/initialized" => ("202 Accepted", vec![], String::new()),
                     "tools/list" => {
                         let pause = state.pause_tools_list.lock().unwrap().take();
@@ -1713,5 +1717,304 @@ fn protocol_schema_ops_match_gateway_plane_enums_exactly() {
     assert_eq!(
         schema_data_ops, code_data_ops,
         "DataPlaneOp enum and spec/keyring-protocol-v1.schema.json data ops drifted"
+    );
+}
+
+#[tokio::test]
+async fn endpoint_change_and_revoke_invalidate_unconsumed_approval_tokens_and_mcp_sessions() {
+    let server_a = MockOAuthMcpServer::start().await;
+    *server_a.state.active_access_token.lock().unwrap() = "api-key-a-placeholder".to_string();
+    *server_a.state.custom_tools_list.lock().unwrap() = Some(json!([
+        {
+            "name": "read_item",
+            "description": "Reads an item",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "write_item",
+            "description": "Writes an item",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }
+    ]));
+
+    let server_b = MockOAuthMcpServer::start().await;
+    *server_b.state.active_access_token.lock().unwrap() = "api-key-b-placeholder".to_string();
+    *server_b.state.custom_tools_list.lock().unwrap() = Some(json!([
+        {
+            "name": "read_item",
+            "description": "Reads an item on Service B",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "write_item",
+            "description": "Writes an item on Service B",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }
+    ]));
+
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path())) as Arc<dyn VaultStore>;
+    let provider = Arc::new(StaticTestRootKey { key: [0x61; 32] }) as Arc<dyn RootKeyProvider>;
+    let gw = KeyringGateway::new(provider, store, test_config()).expect("gateway");
+
+    // 1. Configure Service A, install API key, sync catalog, and trigger an approval challenge.
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "rebind-conn".to_string(),
+        name: "Service A".to_string(),
+        endpoint_url: server_a.mcp_url(),
+        auth_mode: AuthMode::ApiKey,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec![],
+        static_client_id: None,
+    })
+    .expect("upsert A");
+    gw.set_api_key(SetApiKeyRequest {
+        connector_id: "rebind-conn".to_string(),
+        api_key: "api-key-a-placeholder".to_string(),
+    })
+    .expect("set key A");
+    gw.sync_catalog("rebind-conn").await.expect("sync A");
+    assert_eq!(server_a.state.initialize_count.load(Ordering::SeqCst), 1);
+
+    // Calling a read-only tool on Service A reuses the cached MCP session (initialize_count stays 1).
+    let read_a = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-rebind".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: None,
+            },
+            connector_id: "rebind-conn".to_string(),
+            tool_name: "read_item".to_string(),
+            arguments: Map::new(),
+        })
+        .await
+        .expect("read on A");
+    assert!(matches!(read_a, CallToolOutcome::Completed { .. }));
+    assert_eq!(server_a.state.initialize_count.load(Ordering::SeqCst), 1);
+
+    let mut args = Map::new();
+    args.insert("id".to_string(), json!("42"));
+
+    let challenge_a = match gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-rebind".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: None,
+            },
+            connector_id: "rebind-conn".to_string(),
+            tool_name: "write_item".to_string(),
+            arguments: args.clone(),
+        })
+        .await
+        .expect("challenge on A")
+    {
+        CallToolOutcome::ApprovalRequired { challenge } => challenge,
+        other => panic!("expected ApprovalRequired on Service A, got {other:?}"),
+    };
+
+    // Issue an approval token for Service A, leaving it UNCONSUMED.
+    let stale_token_from_a = gw.issue_approval_token(&challenge_a.binding_digest);
+
+    // 2. Reconfigure the connector's endpoint_url to Service B (credentials_invalidated == true).
+    let changed = gw
+        .upsert_connector(UpsertConnectorRequest {
+            id: "rebind-conn".to_string(),
+            name: "Service B".to_string(),
+            endpoint_url: server_b.mcp_url(),
+            auth_mode: AuthMode::ApiKey,
+            policy: PermissionPolicy::Standard,
+            api_key_header_name: None,
+            api_key_prefix: None,
+            oauth_scopes: vec![],
+            static_client_id: None,
+        })
+        .expect("rebind to B");
+    assert!(changed.credentials_invalidated);
+
+    gw.set_api_key(SetApiKeyRequest {
+        connector_id: "rebind-conn".to_string(),
+        api_key: "api-key-b-placeholder".to_string(),
+    })
+    .expect("set key B");
+    gw.sync_catalog("rebind-conn").await.expect("sync B");
+
+    // Attempting to redeem the unconsumed approval token issued before endpoint change MUST fail.
+    let err_after_rebind = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-rebind".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: Some(stale_token_from_a),
+            },
+            connector_id: "rebind-conn".to_string(),
+            tool_name: "write_item".to_string(),
+            arguments: args.clone(),
+        })
+        .await
+        .expect_err("unconsumed approval token issued before endpoint change must be rejected");
+    assert_eq!(err_after_rebind.code(), ErrorCode::InvalidRequest);
+    assert!(
+        server_b.state.tool_calls.lock().unwrap().is_empty(),
+        "Service B tool must never be invoked using a pre-rebind approval token"
+    );
+
+    // Verify endpoint change evicted Service A's cached MCP session: creating a sibling connector
+    // pointing at Service A with the same API key and pre-seeded catalog must re-initialize.
+    gw.upsert_connector(UpsertConnectorRequest {
+        id: "probe-a".to_string(),
+        name: "Service A Probe".to_string(),
+        endpoint_url: server_a.mcp_url(),
+        auth_mode: AuthMode::ApiKey,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec![],
+        static_client_id: None,
+    })
+    .expect("upsert probe-a");
+    let probe_a_summary = gw
+        .set_api_key(SetApiKeyRequest {
+            connector_id: "probe-a".to_string(),
+            api_key: "api-key-a-placeholder".to_string(),
+        })
+        .expect("set key probe-a");
+    gw.vault()
+        .save_connector_tools_if_epoch(
+            "probe-a",
+            probe_a_summary.config.credential_epoch,
+            vec![keyring_core::protocol::ToolDescriptor {
+                connector_id: "probe-a".to_string(),
+                connector_name: "Service A Probe".to_string(),
+                name: "read_item".to_string(),
+                description: Some("Reads an item".to_string()),
+                input_schema: json!({ "type": "object" }),
+                annotations: keyring_core::protocol::ToolAnnotations {
+                    read_only_hint: Some(true),
+                    ..Default::default()
+                },
+            }],
+        )
+        .expect("seed probe-a tool");
+    let _ = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-rebind".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: None,
+            },
+            connector_id: "probe-a".to_string(),
+            tool_name: "read_item".to_string(),
+            arguments: Map::new(),
+        })
+        .await
+        .expect("probe-a read");
+    assert_eq!(
+        server_a.state.initialize_count.load(Ordering::SeqCst),
+        2,
+        "endpoint change must evict prior endpoint's cached MCP session"
+    );
+
+    // 3. Issue a fresh approval token on Service B, then revoke -> unconsumed token AND cached
+    //    Service B MCP session MUST both be invalidated.
+    assert_eq!(server_b.state.initialize_count.load(Ordering::SeqCst), 1);
+    let fresh_token_b = gw.issue_approval_token(&challenge_a.binding_digest);
+    gw.revoke_connector("rebind-conn")
+        .await
+        .expect("revoke connector");
+    let reinserted_b = gw
+        .set_api_key(SetApiKeyRequest {
+            connector_id: "rebind-conn".to_string(),
+            api_key: "api-key-b-placeholder".to_string(),
+        })
+        .expect("re-install key B");
+    gw.vault()
+        .save_connector_tools_if_epoch(
+            "rebind-conn",
+            reinserted_b.config.credential_epoch,
+            vec![
+                keyring_core::protocol::ToolDescriptor {
+                    connector_id: "rebind-conn".to_string(),
+                    connector_name: "Service B".to_string(),
+                    name: "read_item".to_string(),
+                    description: Some("Reads an item on Service B".to_string()),
+                    input_schema: json!({ "type": "object" }),
+                    annotations: keyring_core::protocol::ToolAnnotations {
+                        read_only_hint: Some(true),
+                        ..Default::default()
+                    },
+                },
+                keyring_core::protocol::ToolDescriptor {
+                    connector_id: "rebind-conn".to_string(),
+                    connector_name: "Service B".to_string(),
+                    name: "write_item".to_string(),
+                    description: Some("Writes an item on Service B".to_string()),
+                    input_schema: json!({ "type": "object" }),
+                    annotations: keyring_core::protocol::ToolAnnotations {
+                        read_only_hint: Some(false),
+                        destructive_hint: Some(true),
+                        ..Default::default()
+                    },
+                },
+            ],
+        )
+        .expect("seed B tools without sync_catalog");
+
+    let err_after_revoke = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-rebind".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: Some(fresh_token_b),
+            },
+            connector_id: "rebind-conn".to_string(),
+            tool_name: "write_item".to_string(),
+            arguments: args,
+        })
+        .await
+        .expect_err("unconsumed approval token issued before revoke must be rejected");
+    assert_eq!(err_after_revoke.code(), ErrorCode::InvalidRequest);
+    assert!(
+        server_b.state.tool_calls.lock().unwrap().is_empty(),
+        "Service B tool must never be invoked using a pre-revoke approval token"
+    );
+
+    // Calling read_item on Service B now must re-initialize because revoke evicted the old session.
+    let _ = gw
+        .call_tool(&CallToolRequest {
+            caller: CallerContext {
+                node_id: "node-1".to_string(),
+                session_id: "sess-rebind".to_string(),
+                provider_id: None,
+                bypass_permissions: false,
+                approval_token: None,
+            },
+            connector_id: "rebind-conn".to_string(),
+            tool_name: "read_item".to_string(),
+            arguments: Map::new(),
+        })
+        .await
+        .expect("read on B after revoke");
+    assert_eq!(
+        server_b.state.initialize_count.load(Ordering::SeqCst),
+        2,
+        "revoke_connector must evict the connector endpoint's cached MCP session"
     );
 }

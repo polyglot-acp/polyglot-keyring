@@ -26,8 +26,9 @@ use keyring_core::vault::manager::{generate_high_entropy_token_b64, write_owner_
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{timeout_at, Instant};
 use tracing::warn;
 
 /// Filename inside `<data-dir>` holding the active 256-bit loopback HTTP bearer token.
@@ -38,6 +39,13 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum JSON RPC body size accepted on the loopback HTTP listener (1 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum concurrent in-flight connections accepted by the loopback HTTP debug listener.
+///
+/// Rationale: Bounds per-process memory and socket descriptor usage (`64 * (16 KiB + 1 MiB)`
+/// worst-case request buffers) against local connection-flood DoS while comfortably handling
+/// desktop debug and operator CLI bursts.
+const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 64;
 
 /// Running loopback HTTP debug listener handle that cleans up `loopback.token` on shutdown/drop.
 pub struct LoopbackHttpHandle {
@@ -81,25 +89,48 @@ impl LoopbackHttpHandle {
 
         let task = tokio::spawn(async move {
             let mut connections: JoinSet<()> = JoinSet::new();
+            let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
             loop {
-                tokio::select! {
+                let permit = tokio::select! {
                     biased;
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
+                        continue;
                     }
-                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+                    acquired = Arc::clone(&conn_semaphore).acquire_owned() => {
+                        match acquired {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        }
+                    }
+                };
+
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        drop(permit);
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {
+                        drop(permit);
+                    }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
                                 let gw = Arc::clone(&gateway);
                                 let token = Arc::clone(&bearer_token);
                                 connections.spawn(async move {
+                                    let _permit = permit;
                                     handle_http_connection(stream, gw, token.as_str()).await;
                                 });
                             }
                             Err(err) => {
+                                drop(permit);
                                 warn!(error = %err, "loopback HTTP accept failed");
                                 break;
                             }
@@ -151,10 +182,30 @@ async fn handle_http_connection(
     gateway: Arc<KeyringGateway>,
     expected_token: &str,
 ) {
+    // Reuse `KeyringConfig::http_timeout` across the entire header + body read to prevent
+    // slow-header / slow-body connections from pinning semaphore permits indefinitely.
+    let read_deadline = Instant::now() + gateway.config().http_timeout;
+
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
-        match stream.read(&mut tmp).await {
+        let read_res = match timeout_at(read_deadline, stream.read(&mut tmp)).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = write_json_http(
+                    &mut stream,
+                    "408 Request Timeout",
+                    &[],
+                    &json_error(
+                        ErrorCode::InvalidRequest,
+                        "timed out reading HTTP request headers",
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+        match read_res {
             Ok(0) => return,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
@@ -327,7 +378,23 @@ async fn handle_http_connection(
 
     let total_needed = header_end.saturating_add(content_length);
     while buf.len() < total_needed {
-        match stream.read(&mut tmp).await {
+        let read_res = match timeout_at(read_deadline, stream.read(&mut tmp)).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = write_json_http(
+                    &mut stream,
+                    "408 Request Timeout",
+                    &[],
+                    &json_error(
+                        ErrorCode::InvalidRequest,
+                        "timed out reading HTTP request body",
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+        match read_res {
             Ok(0) => {
                 let _ = write_json_http(
                     &mut stream,

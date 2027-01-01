@@ -10,10 +10,11 @@
 //!   chunks so malicious upstream servers cannot trigger OOM.
 //! - Redacts all credential header values from `Debug`, `Display`, error strings, and tracing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use futures_util::StreamExt;
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -22,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::RwLock;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
@@ -55,6 +55,13 @@ const MAX_ERROR_SNIPPET_BYTES: usize = 256;
 /// Bounded read window inspected before redaction so secrets straddling `MAX_ERROR_SNIPPET_BYTES`
 /// are fully scrubbed before truncating the diagnostic snippet.
 const MAX_ERROR_READ_WINDOW_BYTES: usize = 4096;
+
+/// Maximum number of cached `(endpoint_url, auth_fingerprint)` MCP sessions retained in memory.
+///
+/// Rationale: Bounds per-process memory in long-running daemons as OAuth access tokens rotate or
+/// connectors are reconfigured, evicting the oldest cached session entry (FIFO) while preserving
+/// hot sessions for active connectors.
+const MAX_CACHED_MCP_SESSIONS: usize = 128;
 
 /// Ephemeral last-hop authentication header held strictly in zeroized memory.
 ///
@@ -192,6 +199,64 @@ struct CachedSession {
     protocol_version: String,
 }
 
+#[derive(Debug, Default)]
+struct SessionCache {
+    entries: HashMap<SessionCacheKey, CachedSession>,
+    fifo: VecDeque<SessionCacheKey>,
+}
+
+impl SessionCache {
+    fn get(&self, key: &SessionCacheKey) -> Option<CachedSession> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: SessionCacheKey, session: CachedSession) {
+        let is_new = self.entries.insert(key.clone(), session).is_none();
+        if is_new {
+            self.fifo.push_back(key);
+            while self.entries.len() > MAX_CACHED_MCP_SESSIONS {
+                if let Some(oldest) = self.fifo.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove_if_matching(&mut self, key: &SessionCacheKey, expected_session_id: Option<&str>) {
+        let should_remove = self
+            .entries
+            .get(key)
+            .is_some_and(|cached| cached.session_id.as_deref() == expected_session_id);
+        if should_remove {
+            self.entries.remove(key);
+            self.compact_fifo_if_sparse();
+        }
+    }
+
+    fn remove_endpoint(&mut self, canonical_endpoint: &str) {
+        let before = self.entries.len();
+        self.entries
+            .retain(|cache_key, _| cache_key.endpoint_url != canonical_endpoint);
+        if self.entries.len() != before {
+            self.fifo
+                .retain(|cache_key| cache_key.endpoint_url != canonical_endpoint);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.fifo.clear();
+    }
+
+    fn compact_fifo_if_sparse(&mut self) {
+        if self.fifo.len() > self.entries.len().saturating_mul(2).max(64) {
+            self.fifo.retain(|k| self.entries.contains_key(k));
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawToolsListResult {
@@ -282,7 +347,7 @@ pub fn validate_mcp_endpoint_url(
 pub struct StreamableHttpMcpClient {
     http: Client,
     config: KeyringConfig,
-    sessions: RwLock<HashMap<SessionCacheKey, CachedSession>>,
+    sessions: Mutex<SessionCache>,
     next_id: AtomicU64,
 }
 
@@ -318,23 +383,35 @@ impl StreamableHttpMcpClient {
         Ok(Self {
             http,
             config,
-            sessions: RwLock::new(HashMap::new()),
+            sessions: Mutex::new(SessionCache::default()),
             next_id: AtomicU64::new(1),
         })
     }
 
-    /// Clears all cached `Mcp-Session-Id` entries for the given endpoint URL across auth contexts.
-    pub async fn clear_session(&self, endpoint_url: &str) {
+    /// Synchronously clears all cached `Mcp-Session-Id` entries for `endpoint_url` across all auth
+    /// contexts (safe to invoke from synchronous gateway mutation paths such as `upsert_connector`).
+    pub fn clear_sessions_for_endpoint(&self, endpoint_url: &str) {
         let key = Url::parse(endpoint_url.trim())
             .map(|u| u.to_string())
             .unwrap_or_else(|_| endpoint_url.trim().to_string());
-        let mut sessions = self.sessions.write().await;
-        sessions.retain(|cache_key, _| cache_key.endpoint_url != key);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.remove_endpoint(&key);
+    }
+
+    /// Clears all cached `Mcp-Session-Id` entries for the given endpoint URL across auth contexts.
+    pub async fn clear_session(&self, endpoint_url: &str) {
+        self.clear_sessions_for_endpoint(endpoint_url);
     }
 
     /// Clears all cached `Mcp-Session-Id` entries.
     pub async fn clear_all_sessions(&self) {
-        let mut sessions = self.sessions.write().await;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         sessions.clear();
     }
 
@@ -374,8 +451,7 @@ impl StreamableHttpMcpClient {
                         &url,
                         auth,
                         session.session_id.as_deref(),
-                    )
-                    .await;
+                    );
                     return Err(McpCallError::Other(KeyringError::Upstream(
                         "MCP session expired immediately during tools/list".to_string(),
                     )));
@@ -445,7 +521,7 @@ impl StreamableHttpMcpClient {
             )));
         }
 
-        let mut session = match self.get_cached_session(&url, auth).await {
+        let mut session = match self.get_cached_session(&url, auth) {
             Some(existing) => existing,
             None => self.initialize_session(&url, auth).await?,
         };
@@ -475,8 +551,7 @@ impl StreamableHttpMcpClient {
                         &url,
                         auth,
                         session.session_id.as_deref(),
-                    )
-                    .await;
+                    );
                     if retried_session {
                         return Err(McpCallError::Other(KeyringError::Upstream(
                             "MCP session expired again after automatic re-initialization"
@@ -494,41 +569,36 @@ impl StreamableHttpMcpClient {
         }
     }
 
-    async fn get_cached_session(
-        &self,
-        url: &Url,
-        auth: Option<&AuthHeader>,
-    ) -> Option<CachedSession> {
+    fn get_cached_session(&self, url: &Url, auth: Option<&AuthHeader>) -> Option<CachedSession> {
         let key = SessionCacheKey::from_url_and_auth(url, auth);
-        let sessions = self.sessions.read().await;
-        sessions.get(&key).cloned()
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.get(&key)
     }
 
-    async fn set_cached_session(
-        &self,
-        url: &Url,
-        auth: Option<&AuthHeader>,
-        session: CachedSession,
-    ) {
+    fn set_cached_session(&self, url: &Url, auth: Option<&AuthHeader>, session: CachedSession) {
         let key = SessionCacheKey::from_url_and_auth(url, auth);
-        let mut sessions = self.sessions.write().await;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         sessions.insert(key, session);
     }
 
-    async fn remove_cached_session_if_matching(
+    fn remove_cached_session_if_matching(
         &self,
         url: &Url,
         auth: Option<&AuthHeader>,
         expected_session_id: Option<&str>,
     ) {
         let key = SessionCacheKey::from_url_and_auth(url, auth);
-        let mut sessions = self.sessions.write().await;
-        let should_remove = sessions
-            .get(&key)
-            .is_some_and(|cached| cached.session_id.as_deref() == expected_session_id);
-        if should_remove {
-            sessions.remove(&key);
-        }
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.remove_if_matching(&key, expected_session_id);
     }
 
     async fn initialize_session(
@@ -574,7 +644,7 @@ impl StreamableHttpMcpClient {
         self.post_initialized_notification(url, auth, &session)
             .await?;
 
-        self.set_cached_session(url, auth, session.clone()).await;
+        self.set_cached_session(url, auth, session.clone());
         Ok(session)
     }
 
@@ -592,7 +662,7 @@ impl StreamableHttpMcpClient {
         let resp = self.send_mcp_post(url, auth, Some(session), &body).await?;
 
         let status = resp.status();
-        self.check_common_status(status, &resp)?;
+        self.check_common_status(status, &resp, auth)?;
 
         if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
             return Ok(());
@@ -629,7 +699,7 @@ impl StreamableHttpMcpClient {
 
         let resp = self.send_mcp_post(url, auth, session, &body).await?;
         let status = resp.status();
-        self.check_common_status(status, &resp)?;
+        self.check_common_status(status, &resp, auth)?;
 
         if status == StatusCode::NOT_FOUND && session.and_then(|s| s.session_id.as_ref()).is_some()
         {
@@ -751,7 +821,12 @@ impl StreamableHttpMcpClient {
         })
     }
 
-    fn check_common_status(&self, status: StatusCode, resp: &Response) -> Result<(), McpCallError> {
+    fn check_common_status(
+        &self,
+        status: StatusCode,
+        resp: &Response,
+        auth: Option<&AuthHeader>,
+    ) -> Result<(), McpCallError> {
         if status.is_redirection() {
             return Err(McpCallError::Other(KeyringError::UnsafeEndpoint(format!(
                 "upstream MCP endpoint returned HTTP {} redirect; refusing to follow or forward credentials",
@@ -764,7 +839,7 @@ impl StreamableHttpMcpClient {
                 .headers()
                 .get(reqwest::header::WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
-                .map(|raw| sanitize_and_cap_text(raw, None, MAX_ERROR_SNIPPET_BYTES))
+                .map(|raw| sanitize_and_cap_text(raw, auth, MAX_ERROR_SNIPPET_BYTES))
                 .filter(|s| !s.is_empty());
             return Err(McpCallError::Unauthorized { www_authenticate });
         }
@@ -973,5 +1048,52 @@ mod tests {
         assert!(validate_mcp_endpoint_url("http://127.0.0.1:8080/mcp", true).is_ok());
         assert!(validate_mcp_endpoint_url("http://[::1]:8080/mcp", true).is_ok());
         assert!(validate_mcp_endpoint_url("https://user:pass@mcp.example.com/v1", false).is_err());
+    }
+
+    #[test]
+    fn session_cache_enforces_bounded_cap_and_endpoint_eviction() {
+        let mut cache = SessionCache::default();
+        let url_a = Url::parse("https://a.example.com/mcp").expect("url a");
+        let url_b = Url::parse("https://b.example.com/mcp").expect("url b");
+
+        for i in 0..(MAX_CACHED_MCP_SESSIONS + 16) {
+            let auth = AuthHeader::bearer(format!("tok-{i:04}"));
+            let key = SessionCacheKey::from_url_and_auth(&url_a, Some(&auth));
+            cache.insert(
+                key,
+                CachedSession {
+                    session_id: Some(format!("sess-{i}")),
+                    protocol_version: "2025-06-18".to_string(),
+                },
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHED_MCP_SESSIONS);
+
+        // Oldest entries were evicted FIFO while newest remain cached.
+        let oldest_key =
+            SessionCacheKey::from_url_and_auth(&url_a, Some(&AuthHeader::bearer("tok-0000")));
+        let newest_key = SessionCacheKey::from_url_and_auth(
+            &url_a,
+            Some(&AuthHeader::bearer(format!(
+                "tok-{:04}",
+                MAX_CACHED_MCP_SESSIONS + 15
+            ))),
+        );
+        assert!(cache.get(&oldest_key).is_none());
+        assert!(cache.get(&newest_key).is_some());
+
+        // Endpoint-scoped eviction drops url_a without touching url_b.
+        let b_key = SessionCacheKey::from_url_and_auth(&url_b, None);
+        cache.insert(
+            b_key.clone(),
+            CachedSession {
+                session_id: Some("sess-b".to_string()),
+                protocol_version: "2025-06-18".to_string(),
+            },
+        );
+        cache.remove_endpoint(url_a.as_str());
+        assert!(cache.get(&newest_key).is_none());
+        assert!(cache.get(&b_key).is_some());
+        assert_eq!(cache.entries.len(), 1);
     }
 }

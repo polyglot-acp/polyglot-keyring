@@ -21,6 +21,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::error::{KeyringError, KeyringResult};
+use crate::vault::manager::enforce_owner_only_path_permissions;
 use crate::vault::traits::{
     CatalogCacheSnapshot, VaultLockGuard, VaultSnapshot, VaultStore, WrappedKekRecord,
     WrappedKeySlot,
@@ -177,7 +178,7 @@ impl AtomicFileVaultStore {
             file.sync_all()?;
             // Explicitly drop before ACL hardening and rename so Windows does not hold a handle.
             drop(file);
-            enforce_owner_only_permissions(&tmp_path)?;
+            enforce_owner_only_path_permissions(&tmp_path)?;
             fs::rename(&tmp_path, path)?;
             sync_directory_best_effort(&self.dir);
             Ok(())
@@ -203,179 +204,6 @@ fn create_restricted_temp_file(path: &Path) -> std::io::Result<File> {
         opts.mode(0o600);
     }
     opts.open(path)
-}
-
-fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        enforce_windows_current_user_dacl(path)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn enforce_windows_current_user_dacl(path: &Path) -> std::io::Result<()> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr;
-
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
-        HLOCAL,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    };
-    use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was opened by `OpenProcessToken`.
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct LocalMemGuard(HLOCAL);
-    impl Drop for LocalMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by Win32 security conversion APIs.
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
-        }
-    }
-
-    // 1. Query current process token user SID.
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; `token` receives the opened handle.
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    if opened == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _token_guard = HandleGuard(token);
-
-    let mut needed: u32 = 0;
-    // SAFETY: Passing null buffer queries the required byte length into `needed`.
-    let _ = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
-    // SAFETY: `GetLastError` reads the calling thread's error slot.
-    let probe_err = unsafe { GetLastError() };
-    if probe_err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-        return Err(std::io::Error::from_raw_os_error(probe_err as i32));
-    }
-
-    let mut token_buf = vec![0u8; needed as usize];
-    // SAFETY: `token_buf` is allocated with `needed` bytes for `TOKEN_USER`.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            token_buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` prefix inside `token_buf`.
-    let user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
-    let mut sid_wstr: *mut u16 = ptr::null_mut();
-    // SAFETY: `user_sid` is a valid PSID from `GetTokenInformation`.
-    let converted = unsafe { ConvertSidToStringSidW(user_sid, &mut sid_wstr) };
-    if converted == 0 || sid_wstr.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _sid_guard = LocalMemGuard(sid_wstr as HLOCAL);
-
-    // Measure NUL-terminated UTF-16 SID string.
-    let mut sid_len = 0usize;
-    // SAFETY: `ConvertSidToStringSidW` guarantees a NUL-terminated UTF-16 buffer.
-    while unsafe { *sid_wstr.add(sid_len) } != 0 {
-        sid_len += 1;
-    }
-    // SAFETY: Slice covers `sid_len` valid UTF-16 code units.
-    let sid_str =
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) });
-
-    // 2. Build a protected DACL granting Full Access ONLY to the current user SID.
-    let sddl = format!("D:P(A;;FA;;;{sid_str})");
-    let sddl_wide: Vec<u16> = OsStr::new(&sddl)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let mut sec_desc: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sec_desc` is freed by `LocalMemGuard`.
-    let sd_ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_wide.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sec_desc,
-            ptr::null_mut(),
-        )
-    };
-    if sd_ok == 0 || sec_desc.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    let _sd_guard = LocalMemGuard(sec_desc as HLOCAL);
-
-    let mut dacl_present: i32 = 0;
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut dacl_defaulted: i32 = 0;
-    // SAFETY: `sec_desc` is a valid security descriptor created above.
-    let got_dacl = unsafe {
-        GetSecurityDescriptorDacl(sec_desc, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-    };
-    if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    // 3. Apply the protected DACL to the file path.
-    let mut path_wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `path_wide` is NUL-terminated UTF-16 and `dacl` points inside live `sec_desc`.
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            path_wide.as_mut_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status as i32));
-    }
-
-    Ok(())
 }
 
 fn sync_directory_best_effort(dir: &Path) {

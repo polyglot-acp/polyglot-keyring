@@ -140,6 +140,11 @@ impl PendingApprovalStore {
         }
         removed
     }
+
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.fifo.clear();
+    }
 }
 
 /// Exhaustive set of Host Control Plane RPC operations (single source of truth shared between
@@ -503,12 +508,25 @@ impl KeyringGateway {
     }
 
     /// Creates or updates a connector definition. Changing `endpoint_url` or `auth_mode`
-    /// automatically advances `credential_epoch` and invalidates prior credentials and catalog.
+    /// automatically advances `credential_epoch`, invalidates prior credentials/catalog, clears
+    /// unconsumed approval tokens, and evicts cached MCP sessions for the prior endpoint.
     pub fn upsert_connector(
         &self,
         req: UpsertConnectorRequest,
     ) -> KeyringResult<UpsertConnectorResult> {
-        self.vault.upsert_connector(req)
+        let prior_endpoint = self
+            .vault
+            .get_connector(&req.id)
+            .ok()
+            .map(|r| r.config.endpoint_url);
+        let result = self.vault.upsert_connector(req)?;
+        if result.credentials_invalidated {
+            self.clear_pending_approvals();
+            if let Some(old_ep) = prior_endpoint {
+                self.mcp_client.clear_sessions_for_endpoint(&old_ep);
+            }
+        }
+        Ok(result)
     }
 
     /// Deletes a connector after first attempting RFC 7009 remote token revocation (and atomic
@@ -518,8 +536,8 @@ impl KeyringGateway {
         &self,
         connector_id: &str,
     ) -> KeyringResult<DeleteConnectorResult> {
-        match self.vault.get_connector(connector_id) {
-            Ok(_) => {}
+        let existing_endpoint = match self.vault.get_connector(connector_id) {
+            Ok(rec) => rec.config.endpoint_url,
             Err(KeyringError::ConnectorNotFound(_)) => {
                 return Ok(DeleteConnectorResult {
                     connector_id: connector_id.to_string(),
@@ -529,13 +547,18 @@ impl KeyringGateway {
                 });
             }
             Err(err) => return Err(err),
-        }
+        };
 
         let (revoke_outcome, post_revoke_epoch) =
             self.revoke_connector_with_epoch(connector_id).await?;
         let deleted = self
             .vault
             .delete_connector_if_epoch(connector_id, post_revoke_epoch)?;
+        if deleted {
+            self.clear_pending_approvals();
+            self.mcp_client
+                .clear_sessions_for_endpoint(&existing_endpoint);
+        }
 
         Ok(DeleteConnectorResult {
             connector_id: connector_id.to_string(),
@@ -889,9 +912,18 @@ impl KeyringGateway {
         &self,
         connector_id: &str,
     ) -> KeyringResult<(RevokeOutcome, u64)> {
+        let endpoint_before = self
+            .vault
+            .get_connector(connector_id)
+            .ok()
+            .map(|r| r.config.endpoint_url);
         let (post_revoke_epoch, prior) = self
             .vault
             .clear_credentials_returning_epoch(connector_id, true)?;
+        self.clear_pending_approvals();
+        if let Some(ref ep) = endpoint_before {
+            self.mcp_client.clear_sessions_for_endpoint(ep);
+        }
         let Some((maybe_secret, _prior_meta, prior_cfg)) = prior else {
             return Ok((
                 RevokeOutcome {
@@ -903,6 +935,10 @@ impl KeyringGateway {
                 post_revoke_epoch,
             ));
         };
+        if endpoint_before.as_deref() != Some(prior_cfg.endpoint_url.as_str()) {
+            self.mcp_client
+                .clear_sessions_for_endpoint(&prior_cfg.endpoint_url);
+        }
 
         if prior_cfg.auth_mode == AuthMode::ApiKey {
             return Ok((
@@ -1521,6 +1557,14 @@ impl KeyringGateway {
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn clear_pending_approvals(&self) {
+        let mut pending = self
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.clear();
     }
 
     fn consume_approval_token(&self, token: &str) -> KeyringResult<()> {

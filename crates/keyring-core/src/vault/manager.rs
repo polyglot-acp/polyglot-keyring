@@ -838,6 +838,9 @@ pub fn generate_high_entropy_token_b64() -> Zeroizing<String> {
 
 /// Atomically writes `content` to `path` with owner-only filesystem permissions (Unix `0o600`,
 /// Windows protected current-user-SID DACL) via a same-directory temporary file and rename.
+///
+/// On Windows, the protected DACL is applied to the empty `.tmp` file BEFORE any secret bytes are
+/// written so plaintext never transiently inherits a broader parent directory ACL.
 pub fn write_owner_only_secret_file(path: &Path, content: &[u8]) -> KeyringResult<()> {
     let parent = path
         .parent()
@@ -854,20 +857,42 @@ pub fn write_owner_only_secret_file(path: &Path, content: &[u8]) -> KeyringResul
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
+        #[cfg(windows)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            // Create empty `.tmp` file -> lock down protected current-user DACL -> write secret bytes.
+            let empty = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            drop(empty);
+            enforce_owner_only_path_permissions(&tmp_path)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            file.write_all(content)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
         }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        drop(file);
-        enforce_owner_only_path_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, path)?;
-        Ok(())
+        #[cfg(not(windows))]
+        {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(content)?;
+            file.sync_all()?;
+            drop(file);
+            enforce_owner_only_path_permissions(&tmp_path)?;
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        }
     })();
 
     if let Err(err) = write_res {
@@ -880,7 +905,7 @@ pub fn write_owner_only_secret_file(path: &Path, content: &[u8]) -> KeyringResul
 }
 
 /// Enforces owner-only filesystem permissions (Unix `0o600`, Windows protected current-user-SID
-/// DACL) on an existing file path.
+/// DACL) on an existing file or socket path.
 pub fn enforce_owner_only_path_permissions(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -890,7 +915,27 @@ pub fn enforce_owner_only_path_permissions(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        enforce_windows_current_user_dacl(path)
+        enforce_windows_current_user_dacl(path, false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Enforces owner-only filesystem permissions (Unix `0o700`, Windows protected current-user-SID
+/// inheritable DACL) on an existing directory path.
+pub fn enforce_owner_only_dir_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        enforce_windows_current_user_dacl(path, true)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -900,7 +945,7 @@ pub fn enforce_owner_only_path_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn enforce_windows_current_user_dacl(path: &Path) -> std::io::Result<()> {
+fn enforce_windows_current_user_dacl(path: &Path, inheritable: bool) -> std::io::Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -994,7 +1039,8 @@ fn enforce_windows_current_user_dacl(path: &Path) -> std::io::Result<()> {
     let sid_str =
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) });
 
-    let sddl = format!("D:P(A;;FA;;;{sid_str})");
+    let ace_flags = if inheritable { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{ace_flags};FA;;;{sid_str})");
     let sddl_wide: Vec<u16> = OsStr::new(&sddl)
         .encode_wide()
         .chain(std::iter::once(0))

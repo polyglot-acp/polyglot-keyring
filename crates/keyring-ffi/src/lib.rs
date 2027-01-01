@@ -850,25 +850,15 @@ pub unsafe extern "C" fn keyring_free_string(ptr: *mut c_char) {
     }));
 }
 
-/// Destroys a [`KeyringHandle`], disarms and drains any in-flight host keystore callbacks, shuts
-/// down its embedded Tokio runtime, and finally releases the cross-process vault owner lock.
+/// Destroys a [`KeyringHandle`] using an explicit Tokio runtime shutdown `timeout`.
 ///
-/// Teardown order is strictly:
-/// 1. Lock and disarm `callback_gate` (`*active = false`), draining any active callback.
-/// 2. Drop `gateway`.
-/// 3. Shut down the embedded Tokio runtime (`shutdown_timeout`).
-/// 4. Drop `owner_lock` (`<vault_dir>/.daemon.lock`) last so no new owner can race with teardown.
-///
-/// Passing a null pointer is a guaranteed safe no-op.
+/// Extracted for unit testing so tests can pass `Duration::ZERO` and verify that in-flight host
+/// callbacks are drained deterministically by `callback_gate` alone (never relying on Tokio worker
+/// shutdown grace periods).
 ///
 /// # Safety
-/// `handle` must either be null or a valid pointer previously returned by
-/// [`keyring_create_with_callbacks`] or [`keyring_create_default`] that has not already been
-/// destroyed, with no concurrent [`keyring_call_control_json`] or [`keyring_call_data_json`]
-/// calls still in flight. Host callbacks must not block waiting on the thread calling
-/// `keyring_destroy`.
-#[no_mangle]
-pub unsafe extern "C" fn keyring_destroy(handle: *mut KeyringHandle) {
+/// Identical to [`keyring_destroy`].
+unsafe fn destroy_handle_with_timeout(handle: *mut KeyringHandle, timeout: Duration) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if handle.is_null() || !handle.is_aligned() {
             return;
@@ -895,11 +885,36 @@ pub unsafe extern "C" fn keyring_destroy(handle: *mut KeyringHandle) {
         drop(gateway);
 
         // 3. Drain and shut down the embedded Tokio runtime before relinquishing vault ownership.
-        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        runtime.shutdown_timeout(timeout);
 
         // 4. Release the single-owner vault lock LAST after runtime teardown completes.
         drop(owner_lock);
     }));
+}
+
+/// Destroys a [`KeyringHandle`], disarms and drains any in-flight host keystore callbacks, shuts
+/// down its embedded Tokio runtime, and finally releases the cross-process vault owner lock.
+///
+/// Teardown order is strictly:
+/// 1. Lock and disarm `callback_gate` (`*active = false`), draining any active callback.
+/// 2. Drop `gateway`.
+/// 3. Shut down the embedded Tokio runtime (`shutdown_timeout`).
+/// 4. Drop `owner_lock` (`<vault_dir>/.daemon.lock`) last so no new owner can race with teardown.
+///
+/// Passing a null pointer is a guaranteed safe no-op.
+///
+/// # Safety
+/// `handle` must either be null or a valid pointer previously returned by
+/// [`keyring_create_with_callbacks`] or [`keyring_create_default`] that has not already been
+/// destroyed, with no concurrent [`keyring_call_control_json`] or [`keyring_call_data_json`]
+/// calls still in flight. Host callbacks must not block waiting on the thread calling
+/// `keyring_destroy`.
+#[no_mangle]
+pub unsafe extern "C" fn keyring_destroy(handle: *mut KeyringHandle) {
+    // SAFETY: Forwarded from function safety preconditions.
+    unsafe {
+        destroy_handle_with_timeout(handle, RUNTIME_SHUTDOWN_TIMEOUT);
+    }
 }
 
 #[cfg(test)]
@@ -1135,5 +1150,207 @@ mod tests {
         assert_eq!(state.wrap_calls.load(Ordering::SeqCst), 1);
         assert_eq!(state.unwrap_calls.load(Ordering::SeqCst), 0);
         assert_eq!(state.delete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn destroy_handle_with_zero_timeout_drains_in_flight_callback_via_callback_gate() {
+        use std::sync::{mpsc, Condvar};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct BlockingCallbackState {
+            entered: (Mutex<bool>, Condvar),
+            release: (Mutex<bool>, Condvar),
+            seq: AtomicUsize,
+            wrap_exit_seq: AtomicUsize,
+            wrap_calls: AtomicUsize,
+            unwrap_calls: AtomicUsize,
+        }
+
+        impl BlockingCallbackState {
+            fn new() -> Self {
+                Self {
+                    entered: (Mutex::new(false), Condvar::new()),
+                    release: (Mutex::new(false), Condvar::new()),
+                    seq: AtomicUsize::new(0),
+                    wrap_exit_seq: AtomicUsize::new(0),
+                    wrap_calls: AtomicUsize::new(0),
+                    unwrap_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn wait_entered(&self) {
+                let (lock, cv) = &self.entered;
+                let mut g = lock.lock().expect("entered lock");
+                while !*g {
+                    g = cv.wait(g).expect("entered wait");
+                }
+            }
+
+            fn release(&self) {
+                let (lock, cv) = &self.release;
+                let mut g = lock.lock().expect("release lock");
+                *g = true;
+                cv.notify_all();
+            }
+        }
+
+        extern "C" fn blocking_wrap(
+            user_data: *mut c_void,
+            plaintext_ptr: *const u8,
+            plaintext_len: usize,
+            out_buf: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32 {
+            // SAFETY: `user_data` points to a live `BlockingCallbackState` for this test.
+            let state = unsafe { &*(user_data.cast::<BlockingCallbackState>()) };
+            state.wrap_calls.fetch_add(1, Ordering::SeqCst);
+
+            {
+                let (lock, cv) = &state.entered;
+                let mut g = lock.lock().expect("entered lock");
+                *g = true;
+                cv.notify_all();
+            }
+            {
+                let (lock, cv) = &state.release;
+                let mut g = lock.lock().expect("release lock");
+                while !*g {
+                    g = cv.wait(g).expect("release wait");
+                }
+            }
+
+            if plaintext_len > out_cap {
+                return -1;
+            }
+            // SAFETY: Slices lie within caller-provided bounds.
+            let src = unsafe { std::slice::from_raw_parts(plaintext_ptr, plaintext_len) };
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, plaintext_len) };
+            for (i, &b) in src.iter().enumerate() {
+                dst[i] = b ^ 0x5A;
+            }
+            // SAFETY: `out_len` is valid for a single write.
+            unsafe { *out_len = plaintext_len };
+            let exit_order = state.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            state.wrap_exit_seq.store(exit_order, Ordering::SeqCst);
+            0
+        }
+
+        extern "C" fn counting_unwrap(
+            user_data: *mut c_void,
+            wrapped_ptr: *const u8,
+            wrapped_len: usize,
+            out_buf: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> i32 {
+            // SAFETY: `user_data` points to a live `BlockingCallbackState` for this test.
+            let state = unsafe { &*(user_data.cast::<BlockingCallbackState>()) };
+            state.unwrap_calls.fetch_add(1, Ordering::SeqCst);
+            if wrapped_len > out_cap {
+                return -1;
+            }
+            // SAFETY: Slices lie within caller-provided bounds.
+            let src = unsafe { std::slice::from_raw_parts(wrapped_ptr, wrapped_len) };
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_buf, wrapped_len) };
+            for (i, &b) in src.iter().enumerate() {
+                dst[i] = b ^ 0x5A;
+            }
+            // SAFETY: `out_len` is valid for a single write.
+            unsafe { *out_len = wrapped_len };
+            0
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "pk-ffi-zero-timeout-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp vault dir");
+
+        let state = Arc::new(BlockingCallbackState::new());
+        let user_data = SendSyncUserData(Arc::as_ptr(&state).cast_mut().cast::<c_void>());
+        let callback_gate = Arc::new(Mutex::new(true));
+        let provider: Arc<dyn RootKeyProvider> = Arc::new(FfiCallbackRootKeyProvider::new(
+            ANDROID_KEYSTORE_BACKEND_ID,
+            SecurityLevel::AndroidStrongbox,
+            user_data,
+            blocking_wrap,
+            counting_unwrap,
+            None,
+            Arc::clone(&callback_gate),
+        ));
+
+        let handle = build_handle(
+            temp_dir.clone(),
+            false,
+            Arc::clone(&provider),
+            Some(Arc::clone(&callback_gate)),
+        )
+        .expect("build handle");
+        let handle_ptr = Box::into_raw(Box::new(handle));
+
+        // Spawn a background blocking task inside the handle's runtime that enters `wrap_kek` and
+        // holds `callback_gate` while paused.
+        let slot = Arc::new(MemorySlot::default());
+        let provider_bg = Arc::clone(&provider);
+        let slot_bg = Arc::clone(&slot);
+        // SAFETY: `handle_ptr` is live and not destroyed yet.
+        unsafe {
+            (*handle_ptr).runtime.spawn_blocking(move || {
+                let _ = provider_bg.load_or_create_kek(slot_bg.as_ref());
+            });
+        }
+        state.wait_entered();
+
+        // Destroy with `Duration::ZERO` so `runtime.shutdown_timeout(Duration::ZERO)` NEVER waits
+        // on background tasks: ONLY `callback_gate` can block return until `blocking_wrap` exits.
+        let (done_tx, done_rx) = mpsc::channel();
+        let state_for_destroy = Arc::clone(&state);
+        let handle_addr = handle_ptr as usize;
+        let destroyer = std::thread::spawn(move || {
+            // SAFETY: `handle_addr` is valid and destroyed once.
+            unsafe {
+                destroy_handle_with_timeout(handle_addr as *mut KeyringHandle, Duration::ZERO);
+            }
+            let destroy_order = state_for_destroy.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = done_tx.send(destroy_order);
+        });
+
+        // Confirm `destroy_handle_with_timeout(..., Duration::ZERO)` does NOT return early while
+        // the callback is still executing.
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "destroy_handle_with_timeout(Duration::ZERO) returned before in-flight wrap_kek exited"
+        );
+
+        // Release the paused callback and verify strict happens-before drain order.
+        state.release();
+        let destroy_order = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("destroyer should finish promptly once callback exits");
+        destroyer.join().expect("join destroyer");
+
+        let wrap_order = state.wrap_exit_seq.load(Ordering::SeqCst);
+        assert!(
+            wrap_order > 0 && destroy_order > wrap_order,
+            "callback_gate must hold destroy until wrap_kek returns (wrap={wrap_order}, destroy={destroy_order})"
+        );
+
+        // Post-destroy callback attempts must fail closed without touching host pointers.
+        let post_err = provider
+            .load_existing_kek(slot.as_ref())
+            .expect_err("post-destroy unwrap must fail closed");
+        assert_eq!(post_err.code(), ErrorCode::VaultUnavailable);
+        assert_eq!(state.wrap_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.unwrap_calls.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

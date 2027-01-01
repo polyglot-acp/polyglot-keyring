@@ -16,7 +16,7 @@ Owns the vendor-neutral remote MCP Streamable HTTP client (Track 1D):
 ## File Index
 
 - `mod.rs`: Public API surface re-exporting `AuthHeader`, `McpCallError`, `ToolCallResult`, `StreamableHttpMcpClient`, and `validate_mcp_endpoint_url`.
-- `client.rs`: Streamable HTTP transport implementation, endpoint security validation, `(url, auth_fingerprint)`-isolated session caching with compare-and-remove 404 eviction, bounded streaming JSON/SSE reads, and 401/404/3xx handling.
+- `client.rs`: Streamable HTTP transport implementation, endpoint security validation, bounded FIFO `(url, auth_fingerprint)`-isolated session caching with synchronous endpoint eviction and compare-and-remove 404 eviction, bounded streaming JSON/SSE reads, and secret-redacted 401/404/3xx handling.
 - `sse.rs`: Pure incremental WHATWG `text/event-stream` and JSON-RPC 2.0 response frame extraction.
 
 ## Upstream / Downstream Map
