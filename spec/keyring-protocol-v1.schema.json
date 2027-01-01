@@ -47,7 +47,8 @@
               "connector.oauth_status",
               "connector.complete_oauth_callback",
               "connector.revoke",
-              "connector.sync_catalog"
+              "connector.sync_catalog",
+              "approval.issue"
             ]
           }
         }
@@ -89,6 +90,19 @@
       "then": {
         "properties": {
           "payload": { "$ref": "#/$defs/OAuthStatusPayload" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plane": { "const": "control" },
+          "op": { "const": "approval.issue" }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": { "$ref": "#/$defs/ApprovalIssuePayload" }
         }
       }
     },
@@ -165,6 +179,14 @@
       "additionalProperties": false,
       "properties": {
         "state": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ApprovalIssuePayload": {
+      "type": "object",
+      "required": ["bindingDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "bindingDigest": { "type": "string", "minLength": 1 }
       }
     },
     "SearchToolsPayload": {

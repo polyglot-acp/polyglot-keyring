@@ -10,8 +10,10 @@
 //!   tool inputs.
 //! - **Bounded NDJSON frames:** Every incoming line is strictly capped at
 //!   [`MAX_NDJSON_FRAME_BYTES`] (1 MiB) before deserialization to prevent local OOM DoS.
-//! - **Owner-only socket permissions:** Unix domain sockets are `chmod 0o600` immediately after
-//!   bind; stale socket files are removed ONLY by the caller after acquiring `.daemon.lock`.
+//! - **Owner-only socket permissions & ownership-bound cleanup:** Unix domain sockets are
+//!   `chmod 0o600` immediately after bind; stale socket files are validated and removed ONLY by
+//!   the caller after acquiring `.daemon.lock`, and [`UdsServerHandle`] removes ONLY the socket
+//!   path it successfully bound.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,20 +67,88 @@ async fn dispatch_bound_line(
     }
 }
 
-/// Running `AF_UNIX` UDS listener handle that cleans up its socket file on shutdown or drop.
+#[cfg(windows)]
+struct WindowsShutdownState {
+    stop_flag: std::sync::atomic::AtomicBool,
+    next_conn_id: std::sync::atomic::AtomicU64,
+    active_streams: std::sync::Mutex<std::collections::HashMap<u64, uds_windows::UnixStream>>,
+    socket_path: PathBuf,
+}
+
+#[cfg(windows)]
+impl WindowsShutdownState {
+    fn new(socket_path: PathBuf) -> Self {
+        Self {
+            stop_flag: std::sync::atomic::AtomicBool::new(false),
+            next_conn_id: std::sync::atomic::AtomicU64::new(1),
+            active_streams: std::sync::Mutex::new(std::collections::HashMap::new()),
+            socket_path,
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Registers a cloned handle to an active client connection so shutdown can interrupt a
+    /// blocking read via `shutdown(Shutdown::Both)`. Returns `None` if shutdown has already begun.
+    fn register_stream(&self, stream: &uds_windows::UnixStream) -> Option<u64> {
+        let cloned = stream.try_clone().ok()?;
+        let id = self
+            .next_conn_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut map) = self.active_streams.lock() {
+            if self.is_stopped() {
+                let _ = cloned.shutdown(std::net::Shutdown::Both);
+                return None;
+            }
+            map.insert(id, cloned);
+            Some(id)
+        } else {
+            let _ = cloned.shutdown(std::net::Shutdown::Both);
+            None
+        }
+    }
+
+    fn unregister_stream(&self, id: u64) {
+        if let Ok(mut map) = self.active_streams.lock() {
+            map.remove(&id);
+        }
+    }
+
+    /// Signals stop in strict non-hanging order BEFORE removing the socket file:
+    /// 1. Set `stop_flag = true`,
+    /// 2. Self-connect to the bound socket path to unblock `listener.accept()`,
+    /// 3. Call `shutdown(Shutdown::Both)` on every active client stream to interrupt blocking reads.
+    fn signal_stop_and_abort_clients(&self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = uds_windows::UnixStream::connect(&self.socket_path);
+        if let Ok(mut map) = self.active_streams.lock() {
+            for (_, stream) in map.drain() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
+/// Running `AF_UNIX` UDS listener handle that cleans up ONLY the socket path it successfully bound.
 pub struct UdsServerHandle {
     socket_path: PathBuf,
     plane: PlaneBinding,
     task: Option<JoinHandle<()>>,
+    cleaned_up: bool,
     #[cfg(windows)]
-    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    win_state: Arc<WindowsShutdownState>,
+    #[cfg(windows)]
+    waker_task: Option<JoinHandle<()>>,
 }
 
 impl UdsServerHandle {
     /// Binds a new `AF_UNIX` listener at `socket_path` permanently bound to `plane`.
     ///
-    /// Precondition: The caller MUST already hold `.daemon.lock` and have cleaned any stale socket
-    /// file at `socket_path`.
+    /// Precondition: The caller MUST already hold `.daemon.lock` and have safely validated/removed
+    /// any stale socket file at `socket_path`.
     pub async fn bind(
         socket_path: PathBuf,
         plane: PlaneBinding,
@@ -116,24 +186,26 @@ impl UdsServerHandle {
         self.plane
     }
 
-    /// Waits for the accept loop and active connection handlers to terminate and removes the
-    /// socket file from disk.
+    /// Gracefully stops the accept loop and active client connections, waits for listener
+    /// termination, and finally removes the bound socket file from disk.
     pub async fn shutdown(mut self) {
         #[cfg(windows)]
         {
-            self.stop_flag
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let wake_path = self.socket_path.clone();
+            let win_state = Arc::clone(&self.win_state);
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = uds_windows::UnixStream::connect(&wake_path);
+                win_state.signal_stop_and_abort_clients();
             })
             .await;
+            if let Some(waker) = self.waker_task.take() {
+                waker.abort();
+            }
         }
 
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
         let _ = fs::remove_file(&self.socket_path);
+        self.cleaned_up = true;
     }
 
     #[cfg(unix)]
@@ -199,6 +271,7 @@ impl UdsServerHandle {
             socket_path,
             plane,
             task: Some(task),
+            cleaned_up: false,
         })
     }
 
@@ -209,8 +282,6 @@ impl UdsServerHandle {
         gateway: Arc<KeyringGateway>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self, String> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let listener = uds_windows::UnixListener::bind(&socket_path).map_err(|err| {
             format!(
                 "failed to bind {} Windows AF_UNIX socket '{}': {err}",
@@ -219,42 +290,45 @@ impl UdsServerHandle {
             )
         })?;
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_for_accept = Arc::clone(&stop_flag);
-        let stop_for_wake = Arc::clone(&stop_flag);
-        let wake_path = socket_path.clone();
+        let win_state = Arc::new(WindowsShutdownState::new(socket_path.clone()));
+        let state_for_accept = Arc::clone(&win_state);
+        let state_for_waker = Arc::clone(&win_state);
         let rt_handle = tokio::runtime::Handle::current();
 
-        // Spawn a zero-polling shutdown waker that connects once to unblock `listener.accept()`.
-        tokio::spawn(async move {
+        // Zero-polling shutdown waker: self-connects to unblock `listener.accept()` and aborts
+        // all active client reads before the socket file is removed.
+        let waker_task = tokio::spawn(async move {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
                     break;
                 }
             }
-            stop_for_wake.store(true, Ordering::SeqCst);
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = uds_windows::UnixStream::connect(&wake_path);
+                state_for_waker.signal_stop_and_abort_clients();
             })
             .await;
         });
 
         let task = tokio::task::spawn_blocking(move || {
             for incoming in listener.incoming() {
-                if stop_for_accept.load(Ordering::SeqCst) {
+                if state_for_accept.is_stopped() {
                     break;
                 }
                 match incoming {
                     Ok(stream) => {
+                        if state_for_accept.is_stopped() {
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            break;
+                        }
                         let gw = Arc::clone(&gateway);
                         let handle = rt_handle.clone();
-                        let stop_conn = Arc::clone(&stop_for_accept);
+                        let conn_state = Arc::clone(&state_for_accept);
                         rt_handle.spawn_blocking(move || {
-                            handle_windows_stream(stream, gw, plane, handle, stop_conn);
+                            handle_windows_stream(stream, gw, plane, handle, conn_state);
                         });
                     }
                     Err(err) => {
-                        if !stop_for_accept.load(Ordering::SeqCst) {
+                        if !state_for_accept.is_stopped() {
                             warn!(plane = plane.label(), error = %err, "Windows UDS accept failed");
                         }
                         break;
@@ -267,22 +341,32 @@ impl UdsServerHandle {
             socket_path,
             plane,
             task: Some(task),
-            stop_flag,
+            cleaned_up: false,
+            win_state,
+            waker_task: Some(waker_task),
         })
     }
 }
 
 impl Drop for UdsServerHandle {
     fn drop(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
         #[cfg(windows)]
         {
-            self.stop_flag
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Strict ordering even on abnormal drop: stop_flag -> self-connect wake -> abort
+            // active clients -> THEN remove socket file.
+            self.win_state.signal_stop_and_abort_clients();
+            if let Some(waker) = self.waker_task.take() {
+                waker.abort();
+            }
         }
         if let Some(task) = self.task.take() {
             task.abort();
         }
         let _ = fs::remove_file(&self.socket_path);
+        self.cleaned_up = true;
     }
 }
 
@@ -429,19 +513,38 @@ fn handle_windows_stream(
     gateway: Arc<KeyringGateway>,
     plane: PlaneBinding,
     rt_handle: tokio::runtime::Handle,
-    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    win_state: Arc<WindowsShutdownState>,
 ) {
     use std::io::{BufReader, Write};
-    use std::sync::atomic::Ordering;
+
+    struct ActiveStreamGuard {
+        state: Arc<WindowsShutdownState>,
+        conn_id: u64,
+    }
+    impl Drop for ActiveStreamGuard {
+        fn drop(&mut self) {
+            self.state.unregister_stream(self.conn_id);
+        }
+    }
+
+    let Some(conn_id) = win_state.register_stream(&stream) else {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    };
+    let _active_guard = ActiveStreamGuard {
+        state: Arc::clone(&win_state),
+        conn_id,
+    };
 
     let Ok(mut writer) = stream.try_clone() else {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
         return;
     };
     let mut reader = BufReader::new(stream);
     let mut line_buf = Vec::new();
 
     loop {
-        if stop_flag.load(Ordering::SeqCst) {
+        if win_state.is_stopped() {
             break;
         }
         line_buf.clear();

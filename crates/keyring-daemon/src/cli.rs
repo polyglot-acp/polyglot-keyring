@@ -17,6 +17,7 @@ use keyring_core::protocol::{
     AuthMode, CallToolRequest, CallerContext, PermissionPolicy, SearchToolsRequest,
     SetApiKeyRequest, UpsertConnectorRequest,
 };
+use keyring_core::vault::manager::ExclusiveFileLock;
 use keyring_core::vault::{AtomicFileVaultStore, VaultStore};
 use keyring_core::KEYRING_PROTOCOL_VERSION;
 use keyring_platform::{default_platform_provider, DEFAULT_SERVICE_NAMESPACE};
@@ -25,8 +26,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::server::{
-    run_daemon_until_shutdown, start_daemon, DaemonServeOptions, DEFAULT_CONTROL_SOCKET_NAME,
-    DEFAULT_DATA_SOCKET_NAME,
+    run_daemon_until_shutdown, start_daemon, DaemonServeOptions, DAEMON_LOCK_FILE_NAME,
 };
 
 /// Top-level `polyglot-keyring` CLI arguments.
@@ -72,16 +72,11 @@ pub enum CliCommand {
 }
 
 /// Arguments for `polyglot-keyring serve`.
+///
+/// Control and Data `AF_UNIX` sockets are fixed inside `<data-dir>` (`keyring-control.sock` and
+/// `keyring-data.sock`) so both endpoints remain strictly bound to `<data-dir>/.daemon.lock`.
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    /// Host Control Plane `AF_UNIX` socket path (defaults to `<data-dir>/keyring-control.sock`).
-    #[arg(long, value_name = "PATH")]
-    pub control_socket: Option<PathBuf>,
-
-    /// Agent Data Plane `AF_UNIX` socket path (defaults to `<data-dir>/keyring-data.sock`).
-    #[arg(long, value_name = "PATH")]
-    pub data_socket: Option<PathBuf>,
-
     /// Optional loopback-only HTTP debug listener (e.g., `127.0.0.1:18421`; non-loopback rejected).
     #[arg(long, value_name = "ADDR")]
     pub listen_loopback: Option<SocketAddr>,
@@ -359,24 +354,27 @@ pub async fn execute_cli(cli: Cli) -> Result<(), String> {
     };
 
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+
+    // Mutating / credential-refreshing CLI commands MUST acquire `<data-dir>/.daemon.lock`
+    // BEFORE constructing `KeyringGateway` or touching the vault, preventing concurrent refresh
+    // token races against an active daemon (which would cause `invalid_grant` -> `needs_reauth`).
+    let _cli_daemon_lock = if command_requires_daemon_lock(&command) {
+        Some(acquire_cli_daemon_lock(&data_dir)?)
+    } else {
+        None
+    };
+
     let gateway = build_platform_gateway(&data_dir, config)?;
 
     match command {
         CliCommand::Serve(args) => {
-            let control_socket = args
-                .control_socket
-                .unwrap_or_else(|| data_dir.join(DEFAULT_CONTROL_SOCKET_NAME));
-            let data_socket = args
-                .data_socket
-                .unwrap_or_else(|| data_dir.join(DEFAULT_DATA_SOCKET_NAME));
-
             let opts = DaemonServeOptions {
                 data_dir,
-                control_socket: control_socket.clone(),
-                data_socket: data_socket.clone(),
                 listen_loopback: args.listen_loopback,
                 exit_on_stdin_eof: args.exit_on_stdin_eof,
             };
+            let control_socket = opts.control_socket_path();
+            let data_socket = opts.data_socket_path();
             let daemon = start_daemon(gateway, opts).await?;
             eprintln!(
                 "polyglot-keyring daemon ready (control: {}, data: {})",
@@ -438,6 +436,29 @@ pub async fn execute_cli(cli: Cli) -> Result<(), String> {
             print_json(&outcome)
         }
     }
+}
+
+fn command_requires_daemon_lock(command: &CliCommand) -> bool {
+    match command {
+        // `serve` acquires `.daemon.lock` inside `start_daemon`; `status`, `search`, and
+        // `connector list` are strictly read-only and never trigger OAuth refreshes or vault writes.
+        CliCommand::Serve(_) | CliCommand::Status | CliCommand::Search(_) => false,
+        CliCommand::Call(_) | CliCommand::Oauth(_) => true,
+        CliCommand::Connector(cmd) => !matches!(cmd.action, ConnectorAction::List),
+    }
+}
+
+fn acquire_cli_daemon_lock(data_dir: &Path) -> Result<ExclusiveFileLock, String> {
+    let lock_path = data_dir.join(DAEMON_LOCK_FILE_NAME);
+    ExclusiveFileLock::try_acquire(&lock_path)
+        .map_err(|err| format!("failed to acquire daemon lock '{}': {err}", lock_path.display()))?
+        .ok_or_else(|| {
+            format!(
+                "polyglot-keyring daemon is currently running for '{}' (holds '{}'); stop the daemon or route requests through its UDS socket instead of mutating or refreshing credentials directly",
+                data_dir.display(),
+                DAEMON_LOCK_FILE_NAME
+            )
+        })
 }
 
 fn build_platform_gateway(

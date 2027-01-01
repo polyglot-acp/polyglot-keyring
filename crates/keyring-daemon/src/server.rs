@@ -17,21 +17,22 @@ use crate::uds::{PlaneBinding, UdsServerHandle};
 /// Exclusive single-instance daemon lockfile inside the vault/data directory.
 pub const DAEMON_LOCK_FILE_NAME: &str = ".daemon.lock";
 
-/// Default Control Plane UDS socket filename inside `<data-dir>`.
+/// Fixed Control Plane UDS socket filename inside `<data-dir>`.
 pub const DEFAULT_CONTROL_SOCKET_NAME: &str = "keyring-control.sock";
 
-/// Default Data Plane UDS socket filename inside `<data-dir>`.
+/// Fixed Data Plane UDS socket filename inside `<data-dir>`.
 pub const DEFAULT_DATA_SOCKET_NAME: &str = "keyring-data.sock";
 
 /// Runtime options for [`start_daemon`].
+///
+/// Control and Data `AF_UNIX` sockets are permanently pinned inside `data_dir` (protected by
+/// `<data-dir>/.daemon.lock`) so another daemon instance with a different `data_dir` can never
+/// hijack or unlink sockets belonging to an active daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonServeOptions {
-    /// Vault & runtime data directory holding `.daemon.lock`, `vault.json`, and optional `loopback.token`.
+    /// Vault & runtime data directory holding `.daemon.lock`, `vault.json`, UDS sockets, and
+    /// optional `loopback.token`.
     pub data_dir: PathBuf,
-    /// `AF_UNIX` socket path bound strictly to Host Control Plane RPCs.
-    pub control_socket: PathBuf,
-    /// `AF_UNIX` socket path bound strictly to Agent Data Plane RPCs.
-    pub data_socket: PathBuf,
     /// Optional loopback-only HTTP debug listener address (e.g. `127.0.0.1:0`).
     pub listen_loopback: Option<SocketAddr>,
     /// When `true`, cleanly shuts down the daemon when `stdin` reaches EOF.
@@ -41,15 +42,21 @@ pub struct DaemonServeOptions {
 impl DaemonServeOptions {
     /// Builds default options rooted at `data_dir`.
     pub fn for_data_dir(data_dir: PathBuf) -> Self {
-        let control_socket = data_dir.join(DEFAULT_CONTROL_SOCKET_NAME);
-        let data_socket = data_dir.join(DEFAULT_DATA_SOCKET_NAME);
         Self {
             data_dir,
-            control_socket,
-            data_socket,
             listen_loopback: None,
             exit_on_stdin_eof: false,
         }
+    }
+
+    /// Returns the fixed Control Plane UDS socket path inside `data_dir`.
+    pub fn control_socket_path(&self) -> PathBuf {
+        self.data_dir.join(DEFAULT_CONTROL_SOCKET_NAME)
+    }
+
+    /// Returns the fixed Data Plane UDS socket path inside `data_dir`.
+    pub fn data_socket_path(&self) -> PathBuf {
+        self.data_dir.join(DEFAULT_DATA_SOCKET_NAME)
     }
 }
 
@@ -108,17 +115,13 @@ impl RunningDaemon {
 /// Starts a single-instance `polyglot-keyring` daemon over `gateway`.
 ///
 /// Enforces fail-closed single-instance exclusivity by acquiring `.daemon.lock` via
-/// `fs2::FileExt::try_lock_exclusive` BEFORE removing any stale socket files or binding listeners.
+/// `fs2::FileExt::try_lock_exclusive` BEFORE validating and cleaning stale socket files inside
+/// `opts.data_dir`. Any partial startup failure explicitly shuts down already-bound listeners
+/// before returning an error so no accept thread or socket file is leaked.
 pub async fn start_daemon(
     gateway: Arc<KeyringGateway>,
     opts: DaemonServeOptions,
 ) -> Result<RunningDaemon, String> {
-    if opts.control_socket == opts.data_socket {
-        return Err(
-            "control-socket and data-socket MUST be distinct paths to enforce plane isolation"
-                .to_string(),
-        );
-    }
     if let Some(addr) = opts.listen_loopback {
         if !addr.ip().is_loopback() {
             return Err(format!(
@@ -145,40 +148,58 @@ pub async fn start_daemon(
             )
         })?;
 
-    // 2. Only AFTER holding `.daemon.lock` may we remove stale socket files left by a prior crash.
-    remove_stale_socket(&opts.control_socket)?;
-    remove_stale_socket(&opts.data_socket)?;
+    // 2. Only AFTER holding `.daemon.lock` may we remove verified stale socket files inside
+    //    `data_dir` (refusing to delete any regular file, directory, symlink, or live listener).
+    let control_socket = opts.control_socket_path();
+    let data_socket = opts.data_socket_path();
+    remove_stale_socket(&control_socket)?;
+    remove_stale_socket(&data_socket)?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // 3. Bind strictly separated Control and Data UDS listeners.
+    // 3. Bind strictly separated Control and Data UDS listeners, tearing down cleanly on partial error.
     let control_uds = UdsServerHandle::bind(
-        opts.control_socket.clone(),
+        control_socket,
         PlaneBinding::Control,
         Arc::clone(&gateway),
         shutdown_rx.clone(),
     )
     .await?;
 
-    let data_uds = UdsServerHandle::bind(
-        opts.data_socket.clone(),
+    let data_uds = match UdsServerHandle::bind(
+        data_socket,
         PlaneBinding::Data,
         Arc::clone(&gateway),
         shutdown_rx.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = shutdown_tx.send(true);
+            control_uds.shutdown().await;
+            return Err(err);
+        }
+    };
 
     // 4. Bind optional high-entropy bearer-token loopback HTTP listener.
     let http = match opts.listen_loopback {
-        Some(addr) => Some(
-            LoopbackHttpHandle::start(
-                addr,
-                &opts.data_dir,
-                Arc::clone(&gateway),
-                shutdown_rx.clone(),
-            )
-            .await?,
-        ),
+        Some(addr) => match LoopbackHttpHandle::start(
+            addr,
+            &opts.data_dir,
+            Arc::clone(&gateway),
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let _ = shutdown_tx.send(true);
+                data_uds.shutdown().await;
+                control_uds.shutdown().await;
+                return Err(err);
+            }
+        },
         None => None,
     };
 
@@ -261,7 +282,57 @@ async fn wait_for_shutdown_trigger(stdin_eof_rx: Option<oneshot::Receiver<()>>) 
     }
 }
 
+/// Safely removes a stale `AF_UNIX` socket file ONLY after verifying the existing entry is an
+/// inactive socket (never a regular file, directory, symlink, or live listening socket).
 fn remove_stale_socket(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect existing socket path '{}': {err}",
+                path.display()
+            ));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return Err(format!(
+                "refusing to remove non-socket path '{}' (expected stale AF_UNIX socket)",
+                path.display()
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let attrs = meta.file_attributes();
+        let is_af_unix_reparse = (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+            && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && !meta.file_type().is_symlink();
+        if !is_af_unix_reparse {
+            return Err(format!(
+                "refusing to remove non-socket path '{}' (expected stale Windows AF_UNIX socket)",
+                path.display()
+            ));
+        }
+
+        // Refuse to unlink if an active listener responds on this socket path.
+        if uds_windows::UnixStream::connect(path).is_ok() {
+            return Err(format!(
+                "refusing to remove active AF_UNIX socket '{}' (listener still accepting connections)",
+                path.display()
+            ));
+        }
+    }
+
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),

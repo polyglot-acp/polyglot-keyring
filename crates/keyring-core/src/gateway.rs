@@ -142,58 +142,112 @@ impl PendingApprovalStore {
     }
 }
 
-/// Exhaustive set of Host Control Plane RPC operations (single source of truth; no duplicate
-/// string allowlist).
+/// Exhaustive set of Host Control Plane RPC operations (single source of truth shared between
+/// runtime dispatch and schema contract parity tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlPlaneOp {
+pub enum ControlPlaneOp {
+    /// Query root trust backend status and connector count (`vault.status`).
     VaultStatus,
+    /// List configured connectors as secret-free summaries (`connector.list`).
     ConnectorList,
+    /// Insert or update a connector definition (`connector.upsert`).
     ConnectorUpsert,
+    /// Revoke and delete a connector (`connector.delete`).
     ConnectorDelete,
+    /// Update a connector's permission policy (`connector.set_policy`).
     ConnectorSetPolicy,
+    /// Encrypt and install an API key (`connector.set_api_key`).
     ConnectorSetApiKey,
+    /// Initiate an interactive OAuth 2.1 authorization flow (`connector.start_oauth`).
     ConnectorStartOAuth,
+    /// Query pending or retained terminal OAuth status (`connector.oauth_status`).
     ConnectorOAuthStatus,
+    /// Deliver an out-of-band OAuth authorization callback (`connector.complete_oauth_callback`).
     ConnectorCompleteOAuthCallback,
+    /// Clear local credentials and perform RFC 7009 revocation (`connector.revoke`).
     ConnectorRevoke,
+    /// Synchronize a connector's cached tool catalog (`connector.sync_catalog`).
     ConnectorSyncCatalog,
+    /// Issue a one-time HMAC approval token bound to a challenge digest (`approval.issue`).
     ApprovalIssue,
 }
 
 impl ControlPlaneOp {
-    fn parse(op: &str) -> Option<Self> {
-        match op {
-            "vault.status" => Some(Self::VaultStatus),
-            "connector.list" => Some(Self::ConnectorList),
-            "connector.upsert" => Some(Self::ConnectorUpsert),
-            "connector.delete" => Some(Self::ConnectorDelete),
-            "connector.set_policy" => Some(Self::ConnectorSetPolicy),
-            "connector.set_api_key" => Some(Self::ConnectorSetApiKey),
-            "connector.start_oauth" => Some(Self::ConnectorStartOAuth),
-            "connector.oauth_status" => Some(Self::ConnectorOAuthStatus),
-            "connector.complete_oauth_callback" => Some(Self::ConnectorCompleteOAuthCallback),
-            "connector.revoke" => Some(Self::ConnectorRevoke),
-            "connector.sync_catalog" => Some(Self::ConnectorSyncCatalog),
-            "approval.issue" => Some(Self::ApprovalIssue),
-            _ => None,
+    /// Exhaustive list of all Host Control Plane operations.
+    pub const ALL: &'static [Self] = &[
+        Self::VaultStatus,
+        Self::ConnectorList,
+        Self::ConnectorUpsert,
+        Self::ConnectorDelete,
+        Self::ConnectorSetPolicy,
+        Self::ConnectorSetApiKey,
+        Self::ConnectorStartOAuth,
+        Self::ConnectorOAuthStatus,
+        Self::ConnectorCompleteOAuthCallback,
+        Self::ConnectorRevoke,
+        Self::ConnectorSyncCatalog,
+        Self::ApprovalIssue,
+    ];
+
+    /// Returns the canonical wire `op` string for this Host Control Plane operation.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::VaultStatus => "vault.status",
+            Self::ConnectorList => "connector.list",
+            Self::ConnectorUpsert => "connector.upsert",
+            Self::ConnectorDelete => "connector.delete",
+            Self::ConnectorSetPolicy => "connector.set_policy",
+            Self::ConnectorSetApiKey => "connector.set_api_key",
+            Self::ConnectorStartOAuth => "connector.start_oauth",
+            Self::ConnectorOAuthStatus => "connector.oauth_status",
+            Self::ConnectorCompleteOAuthCallback => "connector.complete_oauth_callback",
+            Self::ConnectorRevoke => "connector.revoke",
+            Self::ConnectorSyncCatalog => "connector.sync_catalog",
+            Self::ApprovalIssue => "approval.issue",
         }
+    }
+
+    /// Returns all canonical wire `op` strings accepted on the Host Control Plane.
+    pub fn all_wire_names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|op| op.wire_name()).collect()
+    }
+
+    /// Parses a wire `op` string into a [`ControlPlaneOp`].
+    pub fn parse(op: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|v| v.wire_name() == op)
     }
 }
 
-/// Exhaustive set of Agent Data Plane RPC operations.
+/// Exhaustive set of Agent Data Plane RPC operations (single source of truth shared between
+/// runtime dispatch and schema contract parity tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DataPlaneOp {
+pub enum DataPlaneOp {
+    /// Search cached external MCP tool descriptors (`external_mcp.search`).
     ExternalMcpSearch,
+    /// Invoke an external MCP tool through the permission gate (`external_mcp.call`).
     ExternalMcpCall,
 }
 
 impl DataPlaneOp {
-    fn parse(op: &str) -> Option<Self> {
-        match op {
-            "external_mcp.search" => Some(Self::ExternalMcpSearch),
-            "external_mcp.call" => Some(Self::ExternalMcpCall),
-            _ => None,
+    /// Exhaustive list of all Agent Data Plane operations.
+    pub const ALL: &'static [Self] = &[Self::ExternalMcpSearch, Self::ExternalMcpCall];
+
+    /// Returns the canonical wire `op` string for this Agent Data Plane operation.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::ExternalMcpSearch => "external_mcp.search",
+            Self::ExternalMcpCall => "external_mcp.call",
         }
+    }
+
+    /// Returns all canonical wire `op` strings accepted on the Agent Data Plane.
+    pub fn all_wire_names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|op| op.wire_name()).collect()
+    }
+
+    /// Parses a wire `op` string into a [`DataPlaneOp`].
+    pub fn parse(op: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|v| v.wire_name() == op)
     }
 }
 

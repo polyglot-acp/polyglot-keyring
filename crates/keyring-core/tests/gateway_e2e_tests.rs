@@ -11,7 +11,8 @@
 //! - Mid-login endpoint URL change rejection (`install_secret_if_epoch`).
 //! - Strict Control Plane vs Data Plane wire isolation (`ErrorCode::PlaneForbidden`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +21,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use keyring_core::config::KeyringConfig;
 use keyring_core::error::ErrorCode;
-use keyring_core::gateway::{KeyringGateway, OAuthFlowStatus, OAuthStatusResult};
+use keyring_core::gateway::{
+    ControlPlaneOp, DataPlaneOp, KeyringGateway, OAuthFlowStatus, OAuthStatusResult,
+};
 use keyring_core::protocol::{
     AuthMode, AuthStatus, CallToolOutcome, CallToolRequest, CallerContext, PermissionPolicy,
     RpcPlane, SearchToolsRequest, SecurityLevel, SetApiKeyRequest, UpsertConnectorRequest,
@@ -1647,5 +1650,68 @@ async fn oauth_status_and_post_completion_wait_preserve_pending_completed_and_fa
     assert_eq!(
         forbidden_resp.error.as_ref().map(|e| e.code),
         Some(ErrorCode::PlaneForbidden)
+    );
+}
+
+#[test]
+fn protocol_schema_ops_match_gateway_plane_enums_exactly() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let schema_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("spec")
+        .join("keyring-protocol-v1.schema.json");
+    let raw = std::fs::read_to_string(&schema_path).expect("read protocol schema");
+    let schema: Value = serde_json::from_str(&raw).expect("parse protocol schema");
+
+    let all_of = schema
+        .get("allOf")
+        .and_then(Value::as_array)
+        .expect("schema.allOf array");
+
+    let extract_plane_ops = |plane_name: &str| -> BTreeSet<String> {
+        let rule = all_of
+            .iter()
+            .find(|entry| {
+                entry
+                    .pointer("/if/properties/plane/const")
+                    .and_then(Value::as_str)
+                    == Some(plane_name)
+                    && entry.pointer("/if/properties/op").is_none()
+            })
+            .unwrap_or_else(|| panic!("missing plane '{plane_name}' op enum rule in schema"));
+
+        rule.pointer("/then/properties/op/enum")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("missing op enum array for plane '{plane_name}'"))
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .expect("schema op enum entry must be string")
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let schema_control_ops = extract_plane_ops("control");
+    let code_control_ops: BTreeSet<String> = ControlPlaneOp::all_wire_names()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        schema_control_ops, code_control_ops,
+        "ControlPlaneOp enum and spec/keyring-protocol-v1.schema.json control ops drifted"
+    );
+    assert!(schema_control_ops.contains("approval.issue"));
+    assert!(schema_control_ops.contains("connector.oauth_status"));
+
+    let schema_data_ops = extract_plane_ops("data");
+    let code_data_ops: BTreeSet<String> = DataPlaneOp::all_wire_names()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        schema_data_ops, code_data_ops,
+        "DataPlaneOp enum and spec/keyring-protocol-v1.schema.json data ops drifted"
     );
 }

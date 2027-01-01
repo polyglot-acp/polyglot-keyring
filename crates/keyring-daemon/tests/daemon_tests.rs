@@ -11,10 +11,12 @@
 //!    argument parsing.
 
 use std::fs;
-use std::net::SocketAddr;
+use std::io::BufRead;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use keyring_core::config::KeyringConfig;
@@ -567,10 +569,6 @@ fn cli_check_binary_stdin_eof_and_subcommand_parsing() {
         "/tmp/example-vault",
         "--allow-insecure-loopback",
         "serve",
-        "--control-socket",
-        "/tmp/ctrl.sock",
-        "--data-socket",
-        "/tmp/data.sock",
         "--listen-loopback",
         "127.0.0.1:18421",
         "--exit-on-stdin-eof",
@@ -578,6 +576,29 @@ fn cli_check_binary_stdin_eof_and_subcommand_parsing() {
     .expect("parse serve");
     assert!(serve_cli.allow_insecure_loopback);
     assert!(matches!(serve_cli.command, Some(CliCommand::Serve(_))));
+
+    // Custom `--control-socket` / `--data-socket` flags are intentionally removed so sockets
+    // stay pinned inside `<data-dir>` under `<data-dir>/.daemon.lock`.
+    assert!(
+        Cli::try_parse_from([
+            "polyglot-keyring",
+            "serve",
+            "--control-socket",
+            "/tmp/other.sock",
+        ])
+        .is_err(),
+        "--control-socket must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "polyglot-keyring",
+            "serve",
+            "--data-socket",
+            "/tmp/other.sock",
+        ])
+        .is_err(),
+        "--data-socket must be rejected"
+    );
 
     let upsert_cli = Cli::try_parse_from([
         "polyglot-keyring",
@@ -661,4 +682,230 @@ fn cli_check_binary_stdin_eof_and_subcommand_parsing() {
     ])
     .expect("parse call");
     assert!(matches!(call_cli.command, Some(CliCommand::Call(_))));
+}
+
+fn wait_for_child_exit_with_timeout(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child status") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child process did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[tokio::test]
+async fn daemon_refuses_to_delete_regular_file_at_socket_path() {
+    let dir = TestTempDir::new("reg-file");
+    let sock_path = dir.path().join(DEFAULT_CONTROL_SOCKET_NAME);
+    let sentinel = b"user-owned-regular-file-must-never-be-deleted-sentinel";
+    fs::write(&sock_path, sentinel).expect("write regular sentinel file");
+
+    let gw = build_test_gateway(dir.path());
+    let opts = DaemonServeOptions::for_data_dir(dir.path().to_path_buf());
+    let err = match start_daemon(gw, opts).await {
+        Ok(_) => panic!("daemon must refuse to unlink a regular file at socket path"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("non-socket"),
+        "expected non-socket safety refusal, got: {err}"
+    );
+
+    let preserved = fs::read(&sock_path).expect("regular file must still exist");
+    assert_eq!(
+        preserved.as_slice(),
+        sentinel,
+        "regular file contents must remain untouched"
+    );
+
+    // Conversely, an actual stale/dead AF_UNIX socket file left behind after a crash IS safely
+    // cleaned up once `.daemon.lock` is acquired so the daemon recovers cleanly.
+    fs::remove_file(&sock_path).expect("remove sentinel");
+    #[cfg(unix)]
+    {
+        let dead_listener =
+            std::os::unix::net::UnixListener::bind(&sock_path).expect("bind stale unix socket");
+        drop(dead_listener);
+    }
+    #[cfg(windows)]
+    {
+        let dead_listener =
+            uds_windows::UnixListener::bind(&sock_path).expect("bind stale windows socket");
+        drop(dead_listener);
+    }
+    assert!(sock_path.exists(), "dead socket file should remain on disk");
+    let gw_recover = build_test_gateway(dir.path());
+    let daemon = start_daemon(
+        gw_recover,
+        DaemonServeOptions::for_data_dir(dir.path().to_path_buf()),
+    )
+    .await
+    .expect("daemon must clean up verified stale AF_UNIX socket and start");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn mutating_cli_subcommands_fail_closed_while_daemon_holds_lock() {
+    let dir = TestTempDir::new("cli-lock");
+    let gw = build_test_gateway(dir.path());
+    let opts = DaemonServeOptions::for_data_dir(dir.path().to_path_buf());
+    let daemon = start_daemon(gw, opts).await.expect("start active daemon");
+
+    let vault_path = dir.path().join("vault.json");
+    assert!(
+        !vault_path.exists(),
+        "vault.json should not exist before CLI invocation"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_polyglot-keyring");
+    let dir_str = dir.path().to_str().expect("utf8 dir");
+
+    let call_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir_str,
+            "call",
+            "--connector",
+            "example",
+            "--tool",
+            "list_items",
+        ])
+        .output()
+        .expect("run CLI call while daemon holds lock");
+    assert!(
+        !call_out.status.success(),
+        "CLI `call` must fail closed when daemon holds .daemon.lock"
+    );
+    let call_stderr = String::from_utf8_lossy(&call_out.stderr);
+    assert!(
+        call_stderr.contains(".daemon.lock") || call_stderr.contains("daemon is currently running"),
+        "expected daemon lock error on `call`, got: {call_stderr}"
+    );
+
+    let sync_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir_str,
+            "connector",
+            "sync-catalog",
+            "--connector",
+            "example",
+        ])
+        .output()
+        .expect("run CLI sync-catalog while daemon holds lock");
+    assert!(
+        !sync_out.status.success(),
+        "CLI `connector sync-catalog` must fail closed when daemon holds .daemon.lock"
+    );
+    let sync_stderr = String::from_utf8_lossy(&sync_out.stderr);
+    assert!(
+        sync_stderr.contains(".daemon.lock") || sync_stderr.contains("daemon is currently running"),
+        "expected daemon lock error on `sync-catalog`, got: {sync_stderr}"
+    );
+
+    assert!(
+        !vault_path.exists(),
+        "CLI commands blocked by .daemon.lock must not touch or create vault.json"
+    );
+
+    daemon.shutdown().await;
+}
+
+#[test]
+fn serve_with_idle_uds_client_exits_within_timeout_on_stdin_eof() {
+    let bin = env!("CARGO_BIN_EXE_polyglot-keyring");
+    let dir = TestTempDir::new("idle-eof");
+    let dir_str = dir.path().to_str().expect("utf8 dir");
+
+    let mut child = Command::new(bin)
+        .args(["--data-dir", dir_str, "serve", "--exit-on-stdin-eof"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon subprocess");
+
+    // Synchronize deterministically on the daemon's ready line printed to stderr.
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let mut stderr_reader = std::io::BufReader::new(stderr);
+    let mut ready_line = String::new();
+    stderr_reader
+        .read_line(&mut ready_line)
+        .expect("read daemon ready line");
+    assert!(
+        ready_line.contains("polyglot-keyring daemon ready"),
+        "unexpected daemon stderr startup line: {ready_line}"
+    );
+
+    // Connect an idle UDS client that sends ZERO bytes and stays open during shutdown.
+    let control_sock = dir.path().join(DEFAULT_CONTROL_SOCKET_NAME);
+    #[cfg(unix)]
+    let _idle_client = std::os::unix::net::UnixStream::connect(&control_sock)
+        .expect("connect idle unix UDS client");
+    #[cfg(windows)]
+    let _idle_client =
+        uds_windows::UnixStream::connect(&control_sock).expect("connect idle windows UDS client");
+
+    // Trigger stdin EOF while the idle client remains connected.
+    drop(child.stdin.take());
+
+    let status = wait_for_child_exit_with_timeout(&mut child, Duration::from_secs(5));
+    assert!(
+        status.success(),
+        "daemon must exit cleanly with idle UDS client on stdin EOF, got status: {status}"
+    );
+    assert!(
+        !control_sock.exists(),
+        "control socket must be removed on exit"
+    );
+    assert!(
+        !dir.path().join(DEFAULT_DATA_SOCKET_NAME).exists(),
+        "data socket must be removed on exit"
+    );
+}
+
+#[test]
+fn serve_exits_nonzero_without_hanging_when_loopback_port_is_occupied() {
+    let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy loopback port");
+    let occupied_addr = occupied.local_addr().expect("occupied addr");
+
+    let bin = env!("CARGO_BIN_EXE_polyglot-keyring");
+    let dir = TestTempDir::new("port-busy");
+    let dir_str = dir.path().to_str().expect("utf8 dir");
+
+    let mut child = Command::new(bin)
+        .args([
+            "--data-dir",
+            dir_str,
+            "serve",
+            "--listen-loopback",
+            &occupied_addr.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon with occupied loopback port");
+
+    let status = wait_for_child_exit_with_timeout(&mut child, Duration::from_secs(5));
+    assert!(
+        !status.success(),
+        "daemon must fail with non-zero exit code when loopback port is already occupied"
+    );
+    assert!(
+        !dir.path().join(DEFAULT_CONTROL_SOCKET_NAME).exists(),
+        "partial startup failure must clean up control socket"
+    );
+    assert!(
+        !dir.path().join(DEFAULT_DATA_SOCKET_NAME).exists(),
+        "partial startup failure must clean up data socket"
+    );
+
+    drop(occupied);
 }
