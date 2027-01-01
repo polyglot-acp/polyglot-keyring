@@ -1,9 +1,22 @@
 //! OS and hardware [`RootKeyProvider`] implementations (`ADR 0001`).
 //!
-//! Full platform backends (Windows DPAPI, macOS Keychain, Linux Secret Service, Android callback
-//! provider) land in Wave 1 Track 1B.
+//! Provides fail-closed platform root trust backends for:
+//! - Windows CurrentUser DPAPI (`WindowsDpapiProvider`)
+//! - macOS Keychain (`MacOsKeychainProvider`)
+//! - Linux D-Bus Secret Service (`LinuxSecretServiceProvider`)
+//! - Cross-platform host callback wrapping (`CallbackKeyWrapProvider`, e.g. AndroidKeyStore)
+//! - Deterministic in-memory test provider (`EphemeralMemoryProvider`)
 
-use std::sync::Mutex;
+pub mod callback;
+#[cfg(target_os = "linux")]
+pub mod linux_secret_service;
+#[cfg(target_os = "macos")]
+pub mod macos_keychain;
+#[cfg(windows)]
+pub mod windows_dpapi;
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use keyring_core::error::{KeyringError, KeyringResult};
 use keyring_core::protocol::SecurityLevel;
@@ -11,10 +24,73 @@ use keyring_core::vault::{LoadedMasterKey, MasterKey, RootKeyProvider, WrappedKe
 use rand::RngCore;
 use zeroize::Zeroizing;
 
-/// Deterministic in-memory [`RootKeyProvider`] strictly for automated tests and Wave 0 checks.
+pub use callback::{CallbackKeyWrapProvider, KeyUnwrapFn, KeyWrapFn, ANDROID_KEYSTORE_BACKEND_ID};
+#[cfg(target_os = "linux")]
+pub use linux_secret_service::{LinuxSecretServiceProvider, LINUX_SECRET_SERVICE_BACKEND_ID};
+#[cfg(target_os = "macos")]
+pub use macos_keychain::{MacOsKeychainProvider, MACOS_KEYCHAIN_BACKEND_ID};
+#[cfg(windows)]
+pub use windows_dpapi::{WindowsDpapiProvider, WIN_DPAPI_BACKEND_ID};
+
+/// Default service/namespace identifier for OS keychains and DPAPI entropy scoping.
+pub const DEFAULT_SERVICE_NAMESPACE: &str = "dev.polyglot.keyring";
+
+/// Default account identifier for OS keychains storing the single 32-byte master KEK.
+pub const DEFAULT_ACCOUNT_NAME: &str = "master-kek-v1";
+
+/// Default KEK generation identifier written to envelopes and wrapped KEK records.
+pub const DEFAULT_KEY_ID: &str = "kek-1";
+
+/// Persisted [`keyring_core::vault::WrappedKekRecord`] schema version.
+pub const WRAPPED_KEK_SCHEMA_VERSION: u32 = 1;
+
+/// Returns the default OS-native [`RootKeyProvider`] for the current target platform.
+///
+/// - **Windows:** [`WindowsDpapiProvider`] scoped to `namespace`.
+/// - **macOS:** [`MacOsKeychainProvider`] scoped to `namespace`.
+/// - **Linux:** [`LinuxSecretServiceProvider`] scoped to `namespace` (fail-closed when D-Bus or
+///   the default collection is unavailable).
+/// - **Android & other targets:** Fails closed with [`KeyringError::VaultUnavailable`] instructing
+///   the host to wire [`CallbackKeyWrapProvider`] (e.g., Kotlin `AndroidKeyStore`).
+pub fn default_platform_provider(namespace: &str) -> KeyringResult<Arc<dyn RootKeyProvider>> {
+    #[cfg(windows)]
+    {
+        Ok(Arc::new(WindowsDpapiProvider::with_namespace(namespace)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Arc::new(MacOsKeychainProvider::with_namespace(namespace)))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Arc::new(LinuxSecretServiceProvider::with_namespace(
+            namespace,
+        )))
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = namespace;
+        Err(KeyringError::VaultUnavailable(
+            "no built-in OS RootKeyProvider for this platform; construct CallbackKeyWrapProvider \
+             with host keystore callbacks (e.g., AndroidKeyStore)"
+                .into(),
+        ))
+    }
+}
+
+/// Deterministic in-memory [`RootKeyProvider`] strictly for automated tests.
 pub struct EphemeralMemoryProvider {
     key_id: String,
     key: Mutex<Option<MasterKey>>,
+}
+
+impl fmt::Debug for EphemeralMemoryProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EphemeralMemoryProvider")
+            .field("backend_id", &"ephemeral-memory")
+            .field("key_id", &self.key_id)
+            .finish()
+    }
 }
 
 impl Default for EphemeralMemoryProvider {
@@ -50,9 +126,7 @@ impl RootKeyProvider for EphemeralMemoryProvider {
         let key = match &*guard {
             Some(existing) => existing.clone(),
             None => {
-                let mut raw = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut raw);
-                let kek = Zeroizing::new(raw);
+                let kek = generate_master_key();
                 *guard = Some(kek.clone());
                 kek
             }
@@ -70,6 +144,38 @@ impl RootKeyProvider for EphemeralMemoryProvider {
             .map_err(|_| KeyringError::VaultUnavailable("ephemeral key lock poisoned".into()))?;
         *guard = None;
         Ok(())
+    }
+}
+
+/// Generates a fresh 256-bit random master KEK from the OS CSPRNG inside zeroized memory.
+pub(crate) fn generate_master_key() -> MasterKey {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    Zeroizing::new(raw)
+}
+
+/// Wraps raw secret bytes in [`Zeroizing`], validates exact 32-byte length, and copies into a
+/// zeroized [`MasterKey`] without exposing key material in error messages.
+pub(crate) fn decode_master_key_bytes(raw: Vec<u8>, backend_id: &str) -> KeyringResult<MasterKey> {
+    let zeroized = Zeroizing::new(raw);
+    if zeroized.len() != 32 {
+        return Err(KeyringError::VaultCrypto(format!(
+            "unwrapped KEK from '{backend_id}' has invalid length {} (expected 32)",
+            zeroized.len()
+        )));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&zeroized);
+    Ok(Zeroizing::new(key))
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) fn normalize_namespace(namespace: &str) -> &str {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() {
+        DEFAULT_SERVICE_NAMESPACE
+    } else {
+        trimmed
     }
 }
 
