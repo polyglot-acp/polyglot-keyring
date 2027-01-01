@@ -1,14 +1,16 @@
 //! Connector vault coordinator combining [`RootKeyProvider`], [`VaultStore`], and AES-256-GCM AAD
-//! envelopes under synchronized state transitions.
+//! envelopes under cross-process synchronized state transitions.
 //!
 //! Origin: `ADR 0001` Section 2 & `PLG-7` connector CRUD contract.
 //! Purpose / invariant:
-//! - Fail-closed root trust on status and secret operations (`VaultUnavailable` never degrades).
+//! - Fail-closed root trust: read/unseal paths NEVER silently create a replacement KEK if the
+//!   existing KEK is missing (`VaultUnavailable`).
 //! - Endpoint URL canonicalization and automatic epoch advancement + credential/catalog
-//!   invalidation whenever an existing connector's canonical endpoint URL changes.
-//! - Atomic local destruction on `delete_connector` and `clear_credentials`.
+//!   invalidation whenever an existing connector's canonical endpoint URL or auth mode changes.
+//! - Full header + context AAD binding (`v1`, `alg`, `key_id`, `connector_id`, `endpoint_url`, `epoch`).
+//! - Cross-process exclusive transaction locking via [`VaultStore::lock_exclusive`].
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
@@ -20,10 +22,11 @@ use crate::protocol::{
 };
 use crate::vault::envelope::{
     build_envelope_aad, canonicalize_endpoint_url, seal_secret, unseal_secret,
+    ENVELOPE_ALG_AES_256_GCM,
 };
 use crate::vault::traits::{
-    CatalogCacheSnapshot, CredentialMetadata, RootKeyProvider, SecretPayload,
-    StoredConnectorRecord, VaultStore,
+    CatalogCacheSnapshot, CredentialMetadata, LoadedMasterKey, RootKeyProvider, SecretPayload,
+    StoredConnectorRecord, VaultLockGuard, VaultSnapshot, VaultStore,
 };
 
 /// Initial `credential_epoch` assigned to newly created connectors.
@@ -35,7 +38,6 @@ pub struct VaultManager {
     root_key_provider: Arc<dyn RootKeyProvider>,
     store: Arc<dyn VaultStore>,
     config: KeyringConfig,
-    lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for VaultManager {
@@ -62,7 +64,6 @@ impl VaultManager {
             root_key_provider,
             store,
             config,
-            lock: Mutex::new(()),
         }
     }
 
@@ -71,13 +72,14 @@ impl VaultManager {
         &self.config
     }
 
-    /// Verifies fail-closed root trust by loading/creating the local KEK and returns [`VaultStatus`].
+    /// Verifies fail-closed root trust and returns [`VaultStatus`].
+    ///
+    /// If encrypted credentials already exist in the vault but the KEK is missing, this fails
+    /// closed with [`KeyringError::VaultUnavailable`] rather than silently creating a replacement KEK.
     pub fn vault_status(&self) -> KeyringResult<VaultStatus> {
         let _guard = self.acquire_lock()?;
-        let kek = self
-            .root_key_provider
-            .load_or_create_kek(self.store.as_ref())?;
         let snapshot = self.store.load_vault()?;
+        let kek = self.load_or_init_kek_safely(&snapshot)?;
         Ok(VaultStatus {
             backend_id: self.root_key_provider.backend_id().to_string(),
             security_level: self.root_key_provider.security_level(),
@@ -247,7 +249,7 @@ impl VaultManager {
     }
 
     /// Encrypts and persists `payload` for connector `id` bound via AAD to
-    /// `(connector_id, canonical_endpoint_url, credential_epoch)`.
+    /// `(v1, alg, key_id, connector_id, canonical_endpoint_url, credential_epoch)`.
     pub fn store_secret(
         &self,
         id: &str,
@@ -257,12 +259,12 @@ impl VaultManager {
         let _guard = self.acquire_lock()?;
         let mut snapshot = self.store.load_vault()?;
         let catalog = self.store.load_catalog_cache()?;
-        let record = snapshot
-            .connectors
-            .get_mut(id)
-            .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
 
-        match (record.config.auth_mode, payload) {
+        let Some(existing) = snapshot.connectors.get(id) else {
+            return Err(KeyringError::ConnectorNotFound(id.to_string()));
+        };
+
+        match (existing.config.auth_mode, payload) {
             (AuthMode::ApiKey, SecretPayload::ApiKey { .. })
             | (AuthMode::OAuth21, SecretPayload::OAuthTokens { .. }) => {}
             (AuthMode::ApiKey, SecretPayload::OAuthTokens { .. }) => {
@@ -277,13 +279,39 @@ impl VaultManager {
             }
         }
 
-        let kek = self
+        // Refuse to silently mint a brand-new KEK if *other* connectors already hold ciphertext
+        // encrypted under a missing KEK.
+        let other_envelopes_exist = snapshot
+            .connectors
+            .iter()
+            .any(|(other_id, rec)| other_id != id && rec.secret_envelope.is_some());
+        let kek = match self
             .root_key_provider
-            .load_or_create_kek(self.store.as_ref())?;
+            .load_existing_kek(self.store.as_ref())?
+        {
+            Some(existing_kek) => existing_kek,
+            None if other_envelopes_exist => {
+                return Err(KeyringError::VaultUnavailable(
+                    "root KEK is missing while other encrypted connectors exist; refusing to silently mint a replacement key"
+                        .to_string(),
+                ));
+            }
+            None => self
+                .root_key_provider
+                .load_or_create_kek(self.store.as_ref())?,
+        };
+
+        let record = snapshot
+            .connectors
+            .get_mut(id)
+            .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
+
         let aad = build_envelope_aad(
             &record.config.id,
             &record.config.endpoint_url,
             record.config.credential_epoch,
+            ENVELOPE_ALG_AES_256_GCM,
+            &kek.key_id,
         );
         let envelope = seal_secret(&kek, &aad, payload)?;
 
@@ -299,6 +327,8 @@ impl VaultManager {
 
     /// Loads and decrypts the stored secret payload for connector `id`, returning `Ok(None)` when
     /// no credential envelope is currently persisted.
+    ///
+    /// Security invariant: NEVER silently creates a new KEK if the existing root KEK is missing.
     pub fn load_secret(
         &self,
         id: &str,
@@ -316,11 +346,20 @@ impl VaultManager {
 
         let kek = self
             .root_key_provider
-            .load_or_create_kek(self.store.as_ref())?;
+            .load_existing_kek(self.store.as_ref())?
+            .ok_or_else(|| {
+                KeyringError::VaultUnavailable(
+                    "root KEK missing; cannot unseal stored credentials without silently creating a new key"
+                        .to_string(),
+                )
+            })?;
+
         let aad = build_envelope_aad(
             &record.config.id,
             &record.config.endpoint_url,
             record.config.credential_epoch,
+            &envelope.alg,
+            &envelope.key_id,
         );
         let payload = unseal_secret(&kek, &aad, envelope)?;
         Ok(Some((
@@ -332,9 +371,9 @@ impl VaultManager {
 
     /// Atomically clears local credentials and cached tools for `id`, advancing `credential_epoch`.
     ///
-    /// If a credential envelope was present, attempts to unseal it before clearing so callers
-    /// (such as RFC 7009 revocation) can revoke the token upstream. Even if unsealing fails (for
-    /// example due to a rotated/unavailable KEK or damaged ciphertext), local destruction still
+    /// Attempts to unseal the prior credential using `load_existing_kek` (never silently minting a
+    /// replacement KEK) so callers can execute RFC 7009 revocation upstream. Even if unsealing fails
+    /// (for example due to a missing/rotated KEK or damaged ciphertext), local destruction still
     /// completes and returns `Ok(Some((None, prior_meta, prior_config)))`.
     pub fn clear_credentials(
         &self,
@@ -356,12 +395,15 @@ impl VaultManager {
                 &prior_config.id,
                 &prior_config.endpoint_url,
                 prior_config.credential_epoch,
+                &envelope.alg,
+                &envelope.key_id,
             );
             let decrypted = self
                 .root_key_provider
-                .load_or_create_kek(self.store.as_ref())
-                .and_then(|kek| unseal_secret(&kek, &aad, envelope))
-                .ok();
+                .load_existing_kek(self.store.as_ref())
+                .ok()
+                .flatten()
+                .and_then(|kek| unseal_secret(&kek, &aad, envelope).ok());
             Some((decrypted, prior_meta, prior_config))
         } else {
             None
@@ -414,15 +456,32 @@ impl VaultManager {
         Ok(())
     }
 
+    fn load_or_init_kek_safely(&self, snapshot: &VaultSnapshot) -> KeyringResult<LoadedMasterKey> {
+        if let Some(kek) = self
+            .root_key_provider
+            .load_existing_kek(self.store.as_ref())?
+        {
+            return Ok(kek);
+        }
+
+        let has_encrypted_credentials = snapshot
+            .connectors
+            .values()
+            .any(|rec| rec.secret_envelope.is_some());
+        if has_encrypted_credentials {
+            return Err(KeyringError::VaultUnavailable(
+                "root KEK missing while encrypted credentials exist in vault".to_string(),
+            ));
+        }
+
+        self.root_key_provider
+            .load_or_create_kek(self.store.as_ref())
+    }
+
     /// Persists `snapshot` after evicting any rebuildable catalog entry for `evict_connector_id`.
-    ///
-    /// Evicting the rebuildable catalog before committing the authoritative vault prevents
-    /// permanent orphaned/cross-endpoint cached tools or lost revocation tokens if the catalog
-    /// write fails; if `save_vault` subsequently fails, the prior catalog cache is best-effort
-    /// restored so the committed state remains intact.
     fn commit_vault_with_catalog_eviction(
         &self,
-        snapshot: &crate::vault::traits::VaultSnapshot,
+        snapshot: &VaultSnapshot,
         evict_connector_id: Option<&str>,
     ) -> KeyringResult<CatalogCacheSnapshot> {
         let mut catalog = self.store.load_catalog_cache()?;
@@ -446,10 +505,8 @@ impl VaultManager {
         Ok(catalog)
     }
 
-    fn acquire_lock(&self) -> KeyringResult<std::sync::MutexGuard<'_, ()>> {
-        self.lock
-            .lock()
-            .map_err(|_| KeyringError::VaultStorage("vault manager lock poisoned".into()))
+    fn acquire_lock(&self) -> KeyringResult<VaultLockGuard> {
+        self.store.lock_exclusive()
     }
 }
 

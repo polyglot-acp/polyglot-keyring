@@ -11,9 +11,10 @@ use keyring_core::protocol::{
     UpsertConnectorRequest,
 };
 use keyring_core::vault::{
-    build_envelope_aad, canonicalize_endpoint_url, seal_secret, unseal_secret,
+    build_envelope_aad, canonicalize_endpoint_url, derive_kek_key_id, seal_secret, unseal_secret,
     AtomicFileVaultStore, CredentialMetadata, InMemoryVaultStore, LoadedMasterKey, RootKeyProvider,
     SecretPayload, VaultManager, VaultStore, WrappedKekRecord, WrappedKeySlot,
+    ENVELOPE_ALG_AES_256_GCM,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -21,22 +22,26 @@ use zeroize::Zeroizing;
 
 /// Deterministic fixed-key `RootKeyProvider` for tests (never relies on OS keystores).
 struct FixedTestKeyProvider {
-    key_id: String,
-    key: [u8; 32],
+    key: Mutex<Option<[u8; 32]>>,
+    initial_fill: u8,
     unavailable: Mutex<bool>,
 }
 
 impl FixedTestKeyProvider {
-    fn new(key_id: &str, fill_byte: u8) -> Self {
+    fn new(_key_id: &str, fill_byte: u8) -> Self {
         Self {
-            key_id: key_id.to_string(),
-            key: [fill_byte; 32],
+            key: Mutex::new(Some([fill_byte; 32])),
+            initial_fill: fill_byte,
             unavailable: Mutex::new(false),
         }
     }
 
     fn set_unavailable(&self, unavailable: bool) {
         *self.unavailable.lock().expect("lock") = unavailable;
+    }
+
+    fn wipe_key(&self) {
+        *self.key.lock().expect("lock") = None;
     }
 }
 
@@ -49,19 +54,35 @@ impl RootKeyProvider for FixedTestKeyProvider {
         SecurityLevel::EphemeralTest
     }
 
+    fn load_existing_kek(
+        &self,
+        _slot: &dyn WrappedKeySlot,
+    ) -> KeyringResult<Option<LoadedMasterKey>> {
+        if *self.unavailable.lock().expect("lock") {
+            return Err(KeyringError::VaultUnavailable(
+                "simulated locked OS keystore".to_string(),
+            ));
+        }
+        Ok(self
+            .key
+            .lock()
+            .expect("lock")
+            .map(|raw| LoadedMasterKey::from_key(Zeroizing::new(raw))))
+    }
+
     fn load_or_create_kek(&self, _slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey> {
         if *self.unavailable.lock().expect("lock") {
             return Err(KeyringError::VaultUnavailable(
                 "simulated locked OS keystore".to_string(),
             ));
         }
-        Ok(LoadedMasterKey {
-            key_id: self.key_id.clone(),
-            key: Zeroizing::new(self.key),
-        })
+        let mut guard = self.key.lock().expect("lock");
+        let raw = *guard.get_or_insert([self.initial_fill; 32]);
+        Ok(LoadedMasterKey::from_key(Zeroizing::new(raw)))
     }
 
     fn delete_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<()> {
+        *self.key.lock().expect("lock") = None;
         slot.delete_wrapped_kek()
     }
 }
@@ -162,16 +183,63 @@ fn canonicalize_endpoint_url_enforces_https_loopback_and_normalization() {
 
 #[test]
 fn envelope_seal_unseal_roundtrip_and_single_bit_tamper_detection() {
-    let kek = LoadedMasterKey {
-        key_id: "kek-v1".to_string(),
-        key: Zeroizing::new([0x42; 32]),
-    };
-    let aad = build_envelope_aad("conn-alpha", "https://api.example.com/mcp", 1);
+    let kek = LoadedMasterKey::from_key(Zeroizing::new([0x42; 32]));
+    let aad = build_envelope_aad(
+        "conn-alpha",
+        "https://api.example.com/mcp",
+        1,
+        ENVELOPE_ALG_AES_256_GCM,
+        &kek.key_id,
+    );
 
-    // Length-prefixed AAD prevents delimiter collision.
+    // Length-prefixed AAD prevents delimiter collision and binds alg + key_id.
     assert_ne!(
-        build_envelope_aad("a|b", "https://example.com/c", 1),
-        build_envelope_aad("a", "b|https://example.com/c", 1)
+        build_envelope_aad(
+            "a|b",
+            "https://example.com/c",
+            1,
+            ENVELOPE_ALG_AES_256_GCM,
+            &kek.key_id
+        ),
+        build_envelope_aad(
+            "a",
+            "b|https://example.com/c",
+            1,
+            ENVELOPE_ALG_AES_256_GCM,
+            &kek.key_id
+        )
+    );
+    assert_ne!(
+        build_envelope_aad(
+            "conn-alpha",
+            "https://api.example.com/mcp",
+            1,
+            ENVELOPE_ALG_AES_256_GCM,
+            "kek-a"
+        ),
+        build_envelope_aad(
+            "conn-alpha",
+            "https://api.example.com/mcp",
+            1,
+            ENVELOPE_ALG_AES_256_GCM,
+            "kek-b"
+        )
+    );
+    assert_ne!(
+        build_envelope_aad(
+            "conn-alpha",
+            "https://api.example.com/mcp",
+            1,
+            "aes-256-gcm",
+            &kek.key_id
+        ),
+        build_envelope_aad(
+            "conn-alpha",
+            "https://api.example.com/mcp",
+            1,
+            "aes-256-gcm-siv",
+            &kek.key_id
+        )
     );
 
     let payload = SecretPayload::OAuthTokens {
@@ -179,6 +247,10 @@ fn envelope_seal_unseal_roundtrip_and_single_bit_tamper_detection() {
         refresh_token: Some("test-refresh-token-placeholder-002".to_string()),
         client_secret: Some("test-client-secret-placeholder-003".to_string()),
         token_type: Some("Bearer".to_string()),
+        token_endpoint: Some("https://auth.example.com/token".to_string()),
+        revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
+        issuer: Some("https://auth.example.com".to_string()),
+        client_id: Some("client-001".to_string()),
     };
 
     let env1 = seal_secret(&kek, &aad, &payload).expect("seal 1");
@@ -403,6 +475,10 @@ fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
                 refresh_token: None,
                 client_secret: None,
                 token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: None,
+                client_id: None,
             },
             CredentialMetadata::default(),
         )
@@ -553,7 +629,7 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
 
     let status = manager.vault_status().expect("vault status");
     assert_eq!(status.backend_id, "fixed-test-provider");
-    assert_eq!(status.key_id, "kek-disk-1");
+    assert!(status.key_id.starts_with("kek-"));
     assert_eq!(status.connector_count, 0);
 
     manager
@@ -571,14 +647,14 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
                 refresh_token: Some(refresh_sentinel.to_string()),
                 client_secret: Some(client_secret_sentinel.to_string()),
                 token_type: Some("Bearer".to_string()),
-            },
-            CredentialMetadata {
-                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
-                has_refresh_token: true,
                 token_endpoint: Some("https://auth.example.com/token".to_string()),
                 revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
                 issuer: Some("https://auth.example.com".to_string()),
                 client_id: Some("client-123".to_string()),
+            },
+            CredentialMetadata {
+                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                has_refresh_token: true,
                 scopes: vec!["read".to_string()],
                 needs_reauth: false,
             },
@@ -596,7 +672,7 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
     assert_eq!(updated_policy.auth_status, AuthStatus::Authorized);
     assert_eq!(updated_policy.cached_tool_count, 1);
 
-    // Inspect raw on-disk files: zero plaintext secrets anywhere and zero leftover temp files.
+    // Inspect raw on-disk files: zero plaintext secrets AND zero plaintext OAuth routing metadata.
     for path in [
         store.vault_path(),
         store.wrapped_kek_path(),
@@ -614,6 +690,18 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
         assert!(
             !raw.contains(client_secret_sentinel),
             "plaintext client secret leaked to {path:?}"
+        );
+        assert!(
+            !raw.contains("https://auth.example.com/token"),
+            "plaintext token_endpoint leaked to {path:?}"
+        );
+        assert!(
+            !raw.contains("https://auth.example.com/revoke"),
+            "plaintext revocation_endpoint leaked to {path:?}"
+        );
+        assert!(
+            !raw.contains("client-123"),
+            "plaintext client_id leaked to {path:?}"
         );
     }
 
@@ -643,15 +731,28 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
         .expect("clear credentials")
         .expect("prior credentials present");
     match &cleared.0 {
-        Some(SecretPayload::OAuthTokens { access_token, .. }) => {
+        Some(SecretPayload::OAuthTokens {
+            access_token,
+            revocation_endpoint,
+            token_endpoint,
+            issuer,
+            client_id,
+            ..
+        }) => {
             assert_eq!(access_token, access_sentinel);
+            assert_eq!(
+                revocation_endpoint.as_deref(),
+                Some("https://auth.example.com/revoke")
+            );
+            assert_eq!(
+                token_endpoint.as_deref(),
+                Some("https://auth.example.com/token")
+            );
+            assert_eq!(issuer.as_deref(), Some("https://auth.example.com"));
+            assert_eq!(client_id.as_deref(), Some("client-123"));
         }
         other => panic!("unexpected prior payload: {other:?}"),
     }
-    assert_eq!(
-        cleared.1.revocation_endpoint.as_deref(),
-        Some("https://auth.example.com/revoke")
-    );
     assert_eq!(cleared.2.credential_epoch, 1);
 
     let vault_raw_after_clear = std::fs::read_to_string(store.vault_path()).expect("read vault");
@@ -876,6 +977,10 @@ fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
                 refresh_token: Some("test-refresh-placeholder".to_string()),
                 client_secret: None,
                 token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: None,
+                client_id: None,
             },
             CredentialMetadata {
                 expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
@@ -901,6 +1006,10 @@ fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
                 refresh_token: None,
                 client_secret: None,
                 token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: None,
+                client_id: None,
             },
             CredentialMetadata {
                 expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
@@ -949,4 +1058,241 @@ fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
 
     // All 2 OAuth connectors + 8 concurrent worker connectors must be persisted with zero lost writes.
     assert_eq!(manager.list_connectors().expect("list all").len(), 10);
+}
+
+#[test]
+fn oauth_routing_endpoints_are_encrypted_and_tampering_fails() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path()));
+    let provider = Arc::new(FixedTestKeyProvider::new("unused", 0x77));
+    let manager = VaultManager::new(
+        provider,
+        Arc::clone(&store) as Arc<dyn VaultStore>,
+        KeyringConfig::default(),
+    );
+
+    manager
+        .upsert_connector(sample_upsert_req(
+            "oauth-p0",
+            "https://mcp.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert");
+
+    let token_ep = "https://auth.example.com/oauth/token";
+    let revoke_ep = "https://auth.example.com/oauth/revoke";
+    let issuer_url = "https://auth.example.com";
+    let client_id = "dcr-client-999";
+
+    manager
+        .store_secret(
+            "oauth-p0",
+            &SecretPayload::OAuthTokens {
+                access_token: "test-access-token-p0".to_string(),
+                refresh_token: Some("test-refresh-token-p0".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some(token_ep.to_string()),
+                revocation_endpoint: Some(revoke_ep.to_string()),
+                issuer: Some(issuer_url.to_string()),
+                client_id: Some(client_id.to_string()),
+            },
+            CredentialMetadata {
+                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                has_refresh_token: true,
+                scopes: vec!["read".to_string()],
+                needs_reauth: false,
+            },
+        )
+        .expect("store secret");
+
+    // 1. None of the OAuth routing endpoints or client_id appear in plaintext vault.json.
+    let raw = std::fs::read_to_string(store.vault_path()).expect("read vault.json");
+    assert!(!raw.contains(token_ep));
+    assert!(!raw.contains(revoke_ep));
+    assert!(!raw.contains(issuer_url));
+    assert!(!raw.contains(client_id));
+
+    // 2. Injecting an attacker `tokenEndpoint` into plaintext `credentialMeta` on disk has zero effect
+    // because routing fields are exclusively read from the authenticated ciphertext payload.
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse vault.json");
+    parsed["connectors"]["oauth-p0"]["credentialMeta"]["tokenEndpoint"] =
+        json!("https://attacker.example.net/steal");
+    std::fs::write(
+        store.vault_path(),
+        serde_json::to_vec_pretty(&parsed).expect("serialize tampered meta"),
+    )
+    .expect("write tampered meta");
+
+    let (loaded, _meta, _cfg) = manager
+        .load_secret("oauth-p0")
+        .expect("load ignores unknown plaintext fields")
+        .expect("secret present");
+    match &loaded {
+        SecretPayload::OAuthTokens {
+            token_endpoint,
+            revocation_endpoint,
+            issuer,
+            client_id: loaded_cid,
+            ..
+        } => {
+            assert_eq!(token_endpoint.as_deref(), Some(token_ep));
+            assert_eq!(revocation_endpoint.as_deref(), Some(revoke_ep));
+            assert_eq!(issuer.as_deref(), Some(issuer_url));
+            assert_eq!(loaded_cid.as_deref(), Some(client_id));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 3. Modifying the encrypted ciphertext (e.g., trying to alter token_endpoint) fails AEAD auth.
+    let ct_b64 = parsed["connectors"]["oauth-p0"]["secretEnvelope"]["ciphertextB64"]
+        .as_str()
+        .expect("ciphertextB64")
+        .to_string();
+    let mut ct = BASE64_STANDARD.decode(&ct_b64).expect("decode ct");
+    let mid = ct.len() / 2;
+    ct[mid] ^= 0xFF;
+    parsed["connectors"]["oauth-p0"]["secretEnvelope"]["ciphertextB64"] =
+        json!(BASE64_STANDARD.encode(ct));
+    std::fs::write(
+        store.vault_path(),
+        serde_json::to_vec_pretty(&parsed).expect("serialize tampered ct"),
+    )
+    .expect("write tampered ct");
+
+    let err = manager
+        .load_secret("oauth-p0")
+        .expect_err("tampered ciphertext must fail authentication");
+    assert_eq!(err.code(), ErrorCode::VaultCryptoError);
+}
+
+#[test]
+fn aad_authenticates_alg_and_key_id_and_missing_kek_never_mints_silently() {
+    let key_a = [0x11; 32];
+    let key_b = [0x22; 32];
+    let id_a = derive_kek_key_id(&key_a);
+    let id_b = derive_kek_key_id(&key_b);
+    assert_ne!(id_a, id_b);
+    assert!(id_a.starts_with("kek-"));
+
+    // Sealing with AAD containing key_id A and attempting to unseal with different AAD must fail.
+    let loaded_a = LoadedMasterKey::from_key(Zeroizing::new(key_a));
+    let aad_a = build_envelope_aad(
+        "conn-1",
+        "https://api.example.com/mcp",
+        1,
+        ENVELOPE_ALG_AES_256_GCM,
+        &loaded_a.key_id,
+    );
+    let wrong_alg_aad = build_envelope_aad(
+        "conn-1",
+        "https://api.example.com/mcp",
+        1,
+        "aes-256-gcm-v2",
+        &loaded_a.key_id,
+    );
+    let env = seal_secret(
+        &loaded_a,
+        &aad_a,
+        &SecretPayload::ApiKey {
+            api_key: "test-api-key-aad".to_string(),
+        },
+    )
+    .expect("seal");
+    assert_eq!(
+        unseal_secret(&loaded_a, &wrong_alg_aad, &env)
+            .expect_err("AAD alg mismatch must fail")
+            .code(),
+        ErrorCode::VaultCryptoError
+    );
+
+    // Missing KEK on read/unseal MUST fail closed with VaultUnavailable and never mint a new key.
+    let store = Arc::new(InMemoryVaultStore::new());
+    let provider = Arc::new(FixedTestKeyProvider::new("unused", 0x33));
+    let manager = VaultManager::new(
+        Arc::clone(&provider) as Arc<dyn RootKeyProvider>,
+        Arc::clone(&store) as Arc<dyn VaultStore>,
+        KeyringConfig::default(),
+    );
+    manager
+        .upsert_connector(sample_upsert_req(
+            "conn-missing-kek",
+            "https://api.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("upsert");
+    manager
+        .store_secret(
+            "conn-missing-kek",
+            &SecretPayload::ApiKey {
+                api_key: "test-secret-missing-kek".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("store");
+
+    // Simulate OS KEK loss.
+    provider.wipe_key();
+
+    let load_err = manager
+        .load_secret("conn-missing-kek")
+        .expect_err("load_secret must fail closed when KEK is missing");
+    assert_eq!(load_err.code(), ErrorCode::VaultUnavailable);
+
+    let status_err = manager
+        .vault_status()
+        .expect_err("vault_status must fail closed when encrypted credentials exist without KEK");
+    assert_eq!(status_err.code(), ErrorCode::VaultUnavailable);
+
+    // Verify provider did NOT silently mint a replacement key.
+    assert!(provider
+        .load_existing_kek(store.as_ref())
+        .expect("check existing")
+        .is_none());
+}
+
+#[test]
+fn atomic_file_store_serializes_multiple_independent_store_instances() {
+    let dir = tempdir().expect("tempdir");
+    let workers = 6;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+
+    for idx in 0..workers {
+        let vault_dir = dir.path().to_path_buf();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            // Each worker constructs an independent `AtomicFileVaultStore` + `VaultManager`
+            // pointing at the same directory (simulating sibling processes sharing one vault).
+            let store = Arc::new(AtomicFileVaultStore::new(vault_dir));
+            let provider = Arc::new(FixedTestKeyProvider::new("unused", 0x55));
+            let mgr = VaultManager::new(provider, store, KeyringConfig::default());
+            let id = format!("proc-worker-{idx}");
+            let url = format!("https://proc-{idx}.example.com/mcp");
+            let token = format!("test-token-proc-{idx}");
+            b.wait();
+            mgr.upsert_connector(sample_upsert_req(&id, &url, AuthMode::ApiKey))
+                .expect("upsert under cross-process lock");
+            mgr.store_secret(
+                &id,
+                &SecretPayload::ApiKey { api_key: token },
+                CredentialMetadata::default(),
+            )
+            .expect("store under cross-process lock");
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker joined");
+    }
+
+    let verifier_store = Arc::new(AtomicFileVaultStore::new(dir.path()));
+    let verifier_provider = Arc::new(FixedTestKeyProvider::new("unused", 0x55));
+    let verifier = VaultManager::new(verifier_provider, verifier_store, KeyringConfig::default());
+    let connectors = verifier.list_connectors().expect("list all");
+    assert_eq!(
+        connectors.len(),
+        workers,
+        "cross-process file lock must prevent lost updates across independent store instances"
+    );
 }

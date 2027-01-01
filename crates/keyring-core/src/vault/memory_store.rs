@@ -1,80 +1,91 @@
-//! Deterministic in-memory [`VaultStore`] and [`WrappedKeySlot`] with fault-injection switches.
+//! Deterministic in-memory [`VaultStore`] and [`WrappedKeySlot`] with fault injection.
 //!
-//! Origin: `ADR 0001` Section 2 & `AGENTS.md` Section 5 (deterministic crash/write-fault testing).
-//! Purpose / invariant: Holds cloned snapshots behind an internal mutex and supports one-shot
-//! programmable write failures so callers can verify prior committed state remains intact on I/O error.
+//! Origin: `ADR 0001` Section 2 (deterministic offline testing without filesystem side effects).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{KeyringError, KeyringResult};
 use crate::vault::traits::{
-    CatalogCacheSnapshot, VaultSnapshot, VaultStore, WrappedKekRecord, WrappedKeySlot,
+    CatalogCacheSnapshot, VaultLockGuard, VaultSnapshot, VaultStore, WrappedKekRecord,
+    WrappedKeySlot,
 };
 
-#[derive(Debug)]
-struct MemoryStoreState {
+#[derive(Debug, Default)]
+struct MemoryState {
     vault: VaultSnapshot,
     wrapped_kek: Option<WrappedKekRecord>,
-    catalog_cache: CatalogCacheSnapshot,
-    fail_next_vault_write: bool,
-    fail_next_kek_write: bool,
-    fail_next_catalog_write: bool,
+    catalog: CatalogCacheSnapshot,
+    fail_next_vault_write: Option<String>,
+    fail_next_kek_write: Option<String>,
+    fail_next_catalog_write: Option<String>,
 }
 
-impl Default for MemoryStoreState {
-    fn default() -> Self {
-        Self {
-            vault: VaultSnapshot::default(),
-            wrapped_kek: None,
-            catalog_cache: CatalogCacheSnapshot {
-                schema_version: 1,
-                tools_by_connector: BTreeMap::new(),
-            },
-            fail_next_vault_write: false,
-            fail_next_kek_write: false,
-            fail_next_catalog_write: false,
+struct MemoryTxLockGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for MemoryTxLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut locked) = self.state.0.lock() {
+            *locked = false;
+            self.state.1.notify_one();
         }
     }
 }
 
-/// In-memory [`VaultStore`] + [`WrappedKeySlot`] with programmable one-shot write fault injection.
+/// Thread-safe in-memory [`VaultStore`] supporting programmable write fault injection.
 #[derive(Debug, Default)]
 pub struct InMemoryVaultStore {
-    state: Mutex<MemoryStoreState>,
+    tx_lock: Arc<(Mutex<bool>, Condvar)>,
+    state: Mutex<MemoryState>,
 }
 
 impl InMemoryVaultStore {
     /// Creates an empty in-memory vault store.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tx_lock: Arc::new((Mutex::new(false), Condvar::new())),
+            state: Mutex::new(MemoryState {
+                vault: VaultSnapshot::default(),
+                wrapped_kek: None,
+                catalog: CatalogCacheSnapshot {
+                    schema_version: 1,
+                    tools_by_connector: BTreeMap::new(),
+                },
+                fail_next_vault_write: None,
+                fail_next_kek_write: None,
+                fail_next_catalog_write: None,
+            }),
+        }
     }
 
-    /// Arms a one-shot failure for the next [`VaultStore::save_vault`] call without mutating state.
+    /// Causes the next [`VaultStore::save_vault`] call to fail with [`KeyringError::VaultStorage`]
+    /// without mutating committed state.
     pub fn fail_next_vault_write(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.fail_next_vault_write = true;
+            guard.fail_next_vault_write = Some("injected vault write failure".to_string());
         }
     }
 
-    /// Arms a one-shot failure for the next [`WrappedKeySlot::save_wrapped_kek`] call without mutating state.
+    /// Causes the next [`WrappedKeySlot::save_wrapped_kek`] call to fail without mutating state.
     pub fn fail_next_kek_write(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.fail_next_kek_write = true;
+            guard.fail_next_kek_write = Some("injected wrapped KEK write failure".to_string());
         }
     }
 
-    /// Arms a one-shot failure for the next [`VaultStore::save_catalog_cache`] call without mutating state.
+    /// Causes the next [`VaultStore::save_catalog_cache`] call to fail without mutating state.
     pub fn fail_next_catalog_write(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.fail_next_catalog_write = true;
+            guard.fail_next_catalog_write = Some("injected catalog write failure".to_string());
         }
     }
 
-    fn lock_state(&self) -> KeyringResult<std::sync::MutexGuard<'_, MemoryStoreState>> {
+    fn lock_state(&self) -> KeyringResult<std::sync::MutexGuard<'_, MemoryState>> {
         self.state
             .lock()
-            .map_err(|_| KeyringError::VaultStorage("in-memory store lock poisoned".into()))
+            .map_err(|_| KeyringError::VaultStorage("in-memory vault store lock poisoned".into()))
     }
 }
 
@@ -85,11 +96,8 @@ impl WrappedKeySlot for InMemoryVaultStore {
 
     fn save_wrapped_kek(&self, record: &WrappedKekRecord) -> KeyringResult<()> {
         let mut guard = self.lock_state()?;
-        if guard.fail_next_kek_write {
-            guard.fail_next_kek_write = false;
-            return Err(KeyringError::VaultStorage(
-                "injected wrapped KEK write failure".into(),
-            ));
+        if let Some(reason) = guard.fail_next_kek_write.take() {
+            return Err(KeyringError::VaultStorage(reason));
         }
         guard.wrapped_kek = Some(record.clone());
         Ok(())
@@ -102,39 +110,48 @@ impl WrappedKeySlot for InMemoryVaultStore {
 }
 
 impl VaultStore for InMemoryVaultStore {
+    fn lock_exclusive(&self) -> KeyringResult<VaultLockGuard> {
+        let state = Arc::clone(&self.tx_lock);
+        let mut locked = state.0.lock().map_err(|_| {
+            KeyringError::VaultStorage("in-memory vault transaction lock poisoned".into())
+        })?;
+        while *locked {
+            locked = state.1.wait(locked).map_err(|_| {
+                KeyringError::VaultStorage("in-memory vault transaction lock poisoned".into())
+            })?;
+        }
+        *locked = true;
+        drop(locked);
+        Ok(Box::new(MemoryTxLockGuard { state }))
+    }
+
     fn load_vault(&self) -> KeyringResult<VaultSnapshot> {
         Ok(self.lock_state()?.vault.clone())
     }
 
     fn save_vault(&self, snapshot: &VaultSnapshot) -> KeyringResult<()> {
         let mut guard = self.lock_state()?;
-        if guard.fail_next_vault_write {
-            guard.fail_next_vault_write = false;
-            return Err(KeyringError::VaultStorage(
-                "injected vault snapshot write failure".into(),
-            ));
+        if let Some(reason) = guard.fail_next_vault_write.take() {
+            return Err(KeyringError::VaultStorage(reason));
         }
         guard.vault = snapshot.clone();
         Ok(())
     }
 
     fn load_catalog_cache(&self) -> KeyringResult<CatalogCacheSnapshot> {
-        Ok(self.lock_state()?.catalog_cache.clone())
+        Ok(self.lock_state()?.catalog.clone())
     }
 
     fn save_catalog_cache(&self, cache: &CatalogCacheSnapshot) -> KeyringResult<()> {
         let mut guard = self.lock_state()?;
-        if guard.fail_next_catalog_write {
-            guard.fail_next_catalog_write = false;
-            return Err(KeyringError::VaultStorage(
-                "injected catalog cache write failure".into(),
-            ));
+        if let Some(reason) = guard.fail_next_catalog_write.take() {
+            return Err(KeyringError::VaultStorage(reason));
         }
         let mut normalized = cache.clone();
         if normalized.schema_version == 0 {
             normalized.schema_version = 1;
         }
-        guard.catalog_cache = normalized;
+        guard.catalog = normalized;
         Ok(())
     }
 }

@@ -2,10 +2,14 @@
 //!
 //! Provides fail-closed platform root trust backends for:
 //! - Windows CurrentUser DPAPI (`WindowsDpapiProvider`)
-//! - macOS Keychain (`MacOsKeychainProvider`)
+//! - macOS Keychain (`MacOsKeychainProvider`) with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`
 //! - Linux D-Bus Secret Service (`LinuxSecretServiceProvider`)
 //! - Cross-platform host callback wrapping (`CallbackKeyWrapProvider`, e.g. AndroidKeyStore)
 //! - Deterministic in-memory test provider (`EphemeralMemoryProvider`)
+//!
+//! Every provider derives `LoadedMasterKey::key_id` deterministically from the 32-byte KEK
+//! fingerprint (`derive_kek_key_id`) and implements `load_existing_kek` so read/unseal paths
+//! never silently mint replacement keys.
 
 pub mod callback;
 #[cfg(target_os = "linux")]
@@ -38,20 +42,10 @@ pub const DEFAULT_SERVICE_NAMESPACE: &str = "dev.polyglot.keyring";
 /// Default account identifier for OS keychains storing the single 32-byte master KEK.
 pub const DEFAULT_ACCOUNT_NAME: &str = "master-kek-v1";
 
-/// Default KEK generation identifier written to envelopes and wrapped KEK records.
-pub const DEFAULT_KEY_ID: &str = "kek-1";
-
 /// Persisted [`keyring_core::vault::WrappedKekRecord`] schema version.
 pub const WRAPPED_KEK_SCHEMA_VERSION: u32 = 1;
 
 /// Returns the default OS-native [`RootKeyProvider`] for the current target platform.
-///
-/// - **Windows:** [`WindowsDpapiProvider`] scoped to `namespace`.
-/// - **macOS:** [`MacOsKeychainProvider`] scoped to `namespace`.
-/// - **Linux:** [`LinuxSecretServiceProvider`] scoped to `namespace` (fail-closed when D-Bus or
-///   the default collection is unavailable).
-/// - **Android & other targets:** Fails closed with [`KeyringError::VaultUnavailable`] instructing
-///   the host to wire [`CallbackKeyWrapProvider`] (e.g., Kotlin `AndroidKeyStore`).
 pub fn default_platform_provider(namespace: &str) -> KeyringResult<Arc<dyn RootKeyProvider>> {
     #[cfg(windows)]
     {
@@ -80,7 +74,6 @@ pub fn default_platform_provider(namespace: &str) -> KeyringResult<Arc<dyn RootK
 
 /// Deterministic in-memory [`RootKeyProvider`] strictly for automated tests.
 pub struct EphemeralMemoryProvider {
-    key_id: String,
     key: Mutex<Option<MasterKey>>,
 }
 
@@ -88,22 +81,20 @@ impl fmt::Debug for EphemeralMemoryProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EphemeralMemoryProvider")
             .field("backend_id", &"ephemeral-memory")
-            .field("key_id", &self.key_id)
             .finish()
     }
 }
 
 impl Default for EphemeralMemoryProvider {
     fn default() -> Self {
-        Self::new("ephemeral-kek-1")
+        Self::new()
     }
 }
 
 impl EphemeralMemoryProvider {
-    /// Creates an ephemeral in-memory provider initialized lazily on first load.
-    pub fn new(key_id: impl Into<String>) -> Self {
+    /// Creates an empty ephemeral in-memory provider initialized lazily on first create.
+    pub fn new() -> Self {
         Self {
-            key_id: key_id.into(),
             key: Mutex::new(None),
         }
     }
@@ -116,6 +107,17 @@ impl RootKeyProvider for EphemeralMemoryProvider {
 
     fn security_level(&self) -> SecurityLevel {
         SecurityLevel::EphemeralTest
+    }
+
+    fn load_existing_kek(
+        &self,
+        _slot: &dyn WrappedKeySlot,
+    ) -> KeyringResult<Option<LoadedMasterKey>> {
+        let guard = self
+            .key
+            .lock()
+            .map_err(|_| KeyringError::VaultUnavailable("ephemeral key lock poisoned".into()))?;
+        Ok(guard.as_ref().cloned().map(LoadedMasterKey::from_key))
     }
 
     fn load_or_create_kek(&self, _slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey> {
@@ -131,10 +133,7 @@ impl RootKeyProvider for EphemeralMemoryProvider {
                 kek
             }
         };
-        Ok(LoadedMasterKey {
-            key_id: self.key_id.clone(),
-            key,
-        })
+        Ok(LoadedMasterKey::from_key(key))
     }
 
     fn delete_kek(&self, _slot: &dyn WrappedKeySlot) -> KeyringResult<()> {
@@ -160,22 +159,23 @@ pub(crate) fn decode_master_key_bytes(raw: Vec<u8>, backend_id: &str) -> Keyring
     let zeroized = Zeroizing::new(raw);
     if zeroized.len() != 32 {
         return Err(KeyringError::VaultCrypto(format!(
-            "unwrapped KEK from '{backend_id}' has invalid length {} (expected 32)",
+            "unwrapped KEK from '{backend_id}' has invalid length {} (expected 32 bytes)",
             zeroized.len()
         )));
     }
     let mut key = [0u8; 32];
-    key.copy_from_slice(&zeroized);
+    key.copy_from_slice(zeroized.as_slice());
     Ok(Zeroizing::new(key))
 }
 
+/// Normalizes a caller-supplied namespace into a non-empty service string.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-pub(crate) fn normalize_namespace(namespace: &str) -> &str {
+pub(crate) fn normalize_namespace(namespace: &str) -> String {
     let trimmed = namespace.trim();
     if trimmed.is_empty() {
-        DEFAULT_SERVICE_NAMESPACE
+        DEFAULT_SERVICE_NAMESPACE.to_string()
     } else {
-        trimmed
+        trimmed.to_string()
     }
 }
 
@@ -199,14 +199,28 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_provider_returns_stable_kek_until_deleted() {
+    fn ephemeral_provider_returns_none_before_create_and_distinct_fingerprints_after_delete() {
         let provider = EphemeralMemoryProvider::default();
         let slot = NoopSlot;
+        assert!(provider.load_existing_kek(&slot).expect("empty").is_none());
+
         let first = provider.load_or_create_kek(&slot).expect("first kek");
-        let second = provider.load_or_create_kek(&slot).expect("second kek");
+        let second = provider
+            .load_existing_kek(&slot)
+            .expect("existing")
+            .expect("some");
         assert_eq!(*first.key, *second.key);
+        assert_eq!(first.key_id, second.key_id);
+        assert!(first.key_id.starts_with("kek-"));
+
         provider.delete_kek(&slot).expect("delete kek");
+        assert!(provider
+            .load_existing_kek(&slot)
+            .expect("deleted")
+            .is_none());
+
         let third = provider.load_or_create_kek(&slot).expect("third kek");
         assert_ne!(*first.key, *third.key);
+        assert_ne!(first.key_id, third.key_id);
     }
 }

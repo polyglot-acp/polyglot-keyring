@@ -2,13 +2,16 @@
 //!
 //! Origin: `ADR 0001` Section 2.
 //! Purpose / invariant: Decouples `keyring-core` completely from OS/hardware keystores and
-//! storage media while guaranteeing fail-closed root trust, unified AES-256-GCM + AAD envelope
-//! semantics, and clean zeroization of plaintext secrets in memory.
+//! storage media while guaranteeing fail-closed root trust, fingerprint-derived KEK IDs,
+//! encrypted OAuth endpoint/client metadata, unified AES-256-GCM + AAD envelopes, and clean
+//! zeroization of plaintext secrets in memory.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::KeyringResult;
@@ -17,12 +20,41 @@ use crate::protocol::{ConnectorConfig, SecretEnvelope, SecurityLevel, ToolDescri
 /// 32-byte (256-bit) local Key Encryption Key held strictly in zeroized memory.
 pub type MasterKey = Zeroizing<[u8; 32]>;
 
+/// Domain separator used when deriving a non-reversible fingerprint `key_id` from a 32-byte KEK.
+const KEK_ID_DOMAIN_SEPARATOR: &[u8] = b"polyglot-keyring:kek-id:v1";
+
+/// Derives a stable, non-reversible fingerprint identifier (`"kek-<16hex>"`) from a 32-byte KEK.
+///
+/// Origin: Security hardening (`ADR 0001`) so KEK loss or rotation produces a distinct `key_id`
+/// instead of silently reusing a hardcoded label across different keys.
+pub fn derive_kek_key_id(key: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(KEK_ID_DOMAIN_SEPARATOR);
+    hasher.update(key);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(4 + 16);
+    hex.push_str("kek-");
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Key material metadata plus 32-byte KEK returned by a [`RootKeyProvider`].
 pub struct LoadedMasterKey {
-    /// Stable generation identifier written into every [`SecretEnvelope::key_id`].
+    /// Fingerprint-derived generation identifier written into every [`SecretEnvelope::key_id`].
     pub key_id: String,
     /// Zeroized 256-bit AES-GCM Key Encryption Key.
     pub key: MasterKey,
+}
+
+impl LoadedMasterKey {
+    /// Constructs a [`LoadedMasterKey`] whose `key_id` is deterministically derived from `key`.
+    pub fn from_key(key: MasterKey) -> Self {
+        let key_id = derive_kek_key_id(&key);
+        Self { key_id, key }
+    }
 }
 
 impl std::fmt::Debug for LoadedMasterKey {
@@ -42,7 +74,7 @@ pub struct WrappedKekRecord {
     pub v: u32,
     /// Owning `RootKeyProvider::backend_id()`.
     pub backend_id: String,
-    /// KEK generation identifier (e.g. `"kek-1"`).
+    /// Fingerprint-derived KEK generation identifier (e.g. `"kek-0123456789abcdef"`).
     pub key_id: String,
     /// Base64-encoded platform-wrapped KEK ciphertext.
     pub wrapped_b64: String,
@@ -74,6 +106,15 @@ pub trait RootKeyProvider: Send + Sync {
     /// Hardware/OS security tier advertised to the Host Control Plane UI.
     fn security_level(&self) -> SecurityLevel;
 
+    /// Loads an existing local 256-bit KEK without creating a replacement key if none exists.
+    ///
+    /// Read/unseal paths MUST call this method so a missing or wiped OS KEK never silently
+    /// generates a fresh key and masquerades as ciphertext tampering.
+    fn load_existing_kek(
+        &self,
+        slot: &dyn WrappedKeySlot,
+    ) -> KeyringResult<Option<LoadedMasterKey>>;
+
     /// Loads or initializes the local 256-bit KEK using the OS/hardware root of trust.
     fn load_or_create_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey>;
 
@@ -81,7 +122,11 @@ pub trait RootKeyProvider: Send + Sync {
     fn delete_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<()>;
 }
 
-/// Non-secret OAuth metadata stored alongside an encrypted credential envelope.
+/// Non-secret display metadata stored alongside an encrypted credential envelope.
+///
+/// Security invariant: Security-sensitive OAuth routing endpoints (`token_endpoint`,
+/// `revocation_endpoint`, `issuer`) and `client_id` MUST live inside the encrypted
+/// [`SecretPayload::OAuthTokens`] envelope, NEVER in this plaintext metadata struct.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialMetadata {
@@ -91,19 +136,7 @@ pub struct CredentialMetadata {
     /// Whether the encrypted payload contains an OAuth `refresh_token`.
     #[serde(default)]
     pub has_refresh_token: bool,
-    /// Dynamically discovered RFC 8414 token endpoint URL (non-secret).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_endpoint: Option<String>,
-    /// Dynamically discovered RFC 7009 revocation endpoint URL (non-secret).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revocation_endpoint: Option<String>,
-    /// Authorization server issuer URL verified via RFC 9207.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issuer: Option<String>,
-    /// OAuth `client_id` obtained via DCR or static config (non-secret).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_id: Option<String>,
-    /// Granted scopes if reported by the token endpoint.
+    /// Granted scopes if reported by the token endpoint (display metadata only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     /// Marks credentials as requiring interactive re-auth (e.g., refresh token rejected).
@@ -122,7 +155,7 @@ pub enum SecretPayload {
         /// Raw API key string.
         api_key: String,
     },
-    /// OAuth 2.1 token set (and optional confidential client secret).
+    /// OAuth 2.1 token set and integrity-protected authorization server routing metadata.
     OAuthTokens {
         /// Current OAuth access token.
         access_token: String,
@@ -133,8 +166,21 @@ pub enum SecretPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_secret: Option<String>,
         /// Token type (typically `"Bearer"`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         token_type: Option<String>,
+        /// Dynamically discovered RFC 8414 token endpoint URL (authenticated inside ciphertext
+        /// so local vault tampering cannot redirect refresh tokens to an attacker host).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_endpoint: Option<String>,
+        /// Dynamically discovered RFC 7009 revocation endpoint URL (authenticated inside ciphertext).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revocation_endpoint: Option<String>,
+        /// Authorization server issuer URL verified via RFC 9207 (authenticated inside ciphertext).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<String>,
+        /// OAuth `client_id` obtained via DCR or static config (authenticated inside ciphertext).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
     },
 }
 
@@ -146,6 +192,10 @@ impl std::fmt::Debug for SecretPayload {
                 refresh_token,
                 client_secret,
                 token_type,
+                token_endpoint,
+                revocation_endpoint,
+                issuer,
+                client_id,
                 ..
             } => f
                 .debug_struct("SecretPayload::OAuthTokens")
@@ -153,6 +203,10 @@ impl std::fmt::Debug for SecretPayload {
                 .field("has_refresh_token", &refresh_token.is_some())
                 .field("has_client_secret", &client_secret.is_some())
                 .field("token_type", token_type)
+                .field("has_token_endpoint", &token_endpoint.is_some())
+                .field("has_revocation_endpoint", &revocation_endpoint.is_some())
+                .field("has_issuer", &issuer.is_some())
+                .field("has_client_id", &client_id.is_some())
                 .finish(),
         }
     }
@@ -164,10 +218,11 @@ impl std::fmt::Debug for SecretPayload {
 pub struct StoredConnectorRecord {
     /// Non-secret connector configuration.
     pub config: ConnectorConfig,
-    /// Optional AEAD-encrypted credential envelope bound via AAD to `(id, endpoint_url, epoch)`.
+    /// Optional AEAD-encrypted credential envelope bound via AAD to
+    /// `(v, alg, key_id, connector_id, endpoint_url, credential_epoch)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_envelope: Option<SecretEnvelope>,
-    /// Non-secret credential metadata (expiry, endpoints, client_id).
+    /// Non-secret display credential metadata (expiry, scopes, refreshable flag).
     #[serde(default)]
     pub credential_meta: CredentialMetadata,
 }
@@ -203,10 +258,18 @@ pub struct CatalogCacheSnapshot {
     pub tools_by_connector: BTreeMap<String, Vec<ToolDescriptor>>,
 }
 
+/// Opaque RAII guard returned by [`VaultStore::lock_exclusive`].
+pub type VaultLockGuard = Box<dyn Any + Send>;
+
 /// Axis 2: Persistence-medium-agnostic vault storage backend (`ADR 0001`).
 ///
-/// Default implementation is `AtomicFileVaultStore` (zero SQLite); tests inject `InMemoryVaultStore`.
+/// Default implementation is `AtomicFileVaultStore` (zero SQLite, cross-process locked);
+/// tests inject `InMemoryVaultStore`.
 pub trait VaultStore: WrappedKeySlot + Send + Sync {
+    /// Acquires an exclusive lock serializing read-modify-write transactions across threads
+    /// and (for file-backed stores) across OS processes sharing the same vault directory.
+    fn lock_exclusive(&self) -> KeyringResult<VaultLockGuard>;
+
     /// Loads the current connector & ciphertext snapshot (returns default empty snapshot if absent).
     fn load_vault(&self) -> KeyringResult<VaultSnapshot>;
 

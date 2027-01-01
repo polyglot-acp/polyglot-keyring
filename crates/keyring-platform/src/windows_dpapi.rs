@@ -2,10 +2,8 @@
 //!
 //! Wraps a single 32-byte local KEK via Win32 `CryptProtectData` / `CryptUnprotectData`
 //! (`CRYPTPROTECT_UI_FORBIDDEN`, CurrentUser scope) with optional application entropy and persists
-//! only the DPAPI ciphertext blob inside [`WrappedKeySlot`].
-//!
-//! Every OS-allocated output buffer (`pbData`) is released via `LocalFree` through an RAII guard,
-//! and plaintext buffers returned by `CryptUnprotectData` are explicitly zeroized before freeing.
+//! only the DPAPI ciphertext blob inside [`WrappedKeySlot`]. Derives `key_id` deterministically
+//! from the KEK fingerprint and verifies it on unwrap.
 
 use std::fmt;
 use std::ptr;
@@ -18,7 +16,8 @@ use chrono::Utc;
 use keyring_core::error::{KeyringError, KeyringResult};
 use keyring_core::protocol::SecurityLevel;
 use keyring_core::vault::{
-    LoadedMasterKey, MasterKey, RootKeyProvider, WrappedKekRecord, WrappedKeySlot,
+    derive_kek_key_id, LoadedMasterKey, MasterKey, RootKeyProvider, WrappedKekRecord,
+    WrappedKeySlot,
 };
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, HLOCAL};
 use windows_sys::Win32::Security::Cryptography::{
@@ -27,8 +26,7 @@ use windows_sys::Win32::Security::Cryptography::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    generate_master_key, normalize_namespace, DEFAULT_KEY_ID, DEFAULT_SERVICE_NAMESPACE,
-    WRAPPED_KEK_SCHEMA_VERSION,
+    generate_master_key, normalize_namespace, DEFAULT_SERVICE_NAMESPACE, WRAPPED_KEK_SCHEMA_VERSION,
 };
 
 /// Stable backend identifier for the Windows DPAPI root trust provider.
@@ -44,7 +42,6 @@ const WIN32_NTE_BAD_KEYSET: u32 = 0x8009_0016;
 
 /// Windows CurrentUser DPAPI [`RootKeyProvider`].
 pub struct WindowsDpapiProvider {
-    key_id: String,
     entropy: Vec<u8>,
     op_lock: Mutex<()>,
 }
@@ -53,7 +50,6 @@ impl fmt::Debug for WindowsDpapiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WindowsDpapiProvider")
             .field("backend_id", &WIN_DPAPI_BACKEND_ID)
-            .field("key_id", &self.key_id)
             .field("has_entropy", &(!self.entropy.is_empty()))
             .finish()
     }
@@ -70,17 +66,12 @@ impl WindowsDpapiProvider {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            key_id: DEFAULT_KEY_ID.to_string(),
             entropy: DEFAULT_DPAPI_ENTROPY.to_vec(),
             op_lock: Mutex::new(()),
         }
     }
 
     /// Creates a Windows DPAPI provider scoped to a vault namespace.
-    ///
-    /// When `namespace` is empty or matches [`DEFAULT_SERVICE_NAMESPACE`], the default entropy
-    /// (`"polyglot-keyring-kek-v1"`) is used; custom namespaces derive a distinct entropy tag to
-    /// cryptographically isolate wrapped KEKs across separate vaults.
     #[must_use]
     pub fn with_namespace(namespace: &str) -> Self {
         let effective = normalize_namespace(namespace);
@@ -95,17 +86,43 @@ impl WindowsDpapiProvider {
     #[must_use]
     pub fn with_entropy(entropy: impl Into<Vec<u8>>) -> Self {
         Self {
-            key_id: DEFAULT_KEY_ID.to_string(),
             entropy: entropy.into(),
             op_lock: Mutex::new(()),
         }
     }
 
-    /// Overrides the KEK generation identifier written to [`WrappedKekRecord::key_id`].
-    #[must_use]
-    pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
-        self.key_id = key_id.into();
-        self
+    fn unwrap_existing_record(&self, record: WrappedKekRecord) -> KeyringResult<LoadedMasterKey> {
+        if record.v != WRAPPED_KEK_SCHEMA_VERSION {
+            return Err(KeyringError::VaultCrypto(format!(
+                "unsupported wrapped KEK schema version {} for '{}'",
+                record.v, WIN_DPAPI_BACKEND_ID
+            )));
+        }
+        if record.backend_id != WIN_DPAPI_BACKEND_ID {
+            return Err(KeyringError::VaultUnavailable(format!(
+                "wrapped KEK backend mismatch: expected '{}', found '{}'",
+                WIN_DPAPI_BACKEND_ID, record.backend_id
+            )));
+        }
+
+        let wrapped = STANDARD.decode(&record.wrapped_b64).map_err(|err| {
+            KeyringError::VaultCrypto(format!(
+                "failed to base64-decode Windows DPAPI wrapped KEK: {err}"
+            ))
+        })?;
+        let key = dpapi_unprotect(&wrapped, &self.entropy)?;
+        let expected_id = derive_kek_key_id(&key);
+        if record.key_id != expected_id {
+            return Err(KeyringError::VaultCrypto(format!(
+                "Windows DPAPI wrapped KEK fingerprint mismatch: slot key_id '{}' != derived '{}'",
+                record.key_id, expected_id
+            )));
+        }
+
+        Ok(LoadedMasterKey {
+            key_id: expected_id,
+            key,
+        })
     }
 }
 
@@ -118,53 +135,42 @@ impl RootKeyProvider for WindowsDpapiProvider {
         SecurityLevel::WindowsDpapi
     }
 
+    fn load_existing_kek(
+        &self,
+        slot: &dyn WrappedKeySlot,
+    ) -> KeyringResult<Option<LoadedMasterKey>> {
+        let _guard = self.op_lock.lock().map_err(|_| {
+            KeyringError::VaultUnavailable("Windows DPAPI provider lock poisoned".into())
+        })?;
+
+        match slot.load_wrapped_kek()? {
+            Some(record) => self.unwrap_existing_record(record).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn load_or_create_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey> {
         let _guard = self.op_lock.lock().map_err(|_| {
             KeyringError::VaultUnavailable("Windows DPAPI provider lock poisoned".into())
         })?;
 
         if let Some(record) = slot.load_wrapped_kek()? {
-            if record.v != WRAPPED_KEK_SCHEMA_VERSION {
-                return Err(KeyringError::VaultCrypto(format!(
-                    "unsupported wrapped KEK schema version {} for '{}'",
-                    record.v, WIN_DPAPI_BACKEND_ID
-                )));
-            }
-            if record.backend_id != WIN_DPAPI_BACKEND_ID {
-                return Err(KeyringError::VaultUnavailable(format!(
-                    "wrapped KEK backend mismatch: expected '{}', found '{}'",
-                    WIN_DPAPI_BACKEND_ID, record.backend_id
-                )));
-            }
-
-            let wrapped = STANDARD.decode(&record.wrapped_b64).map_err(|err| {
-                KeyringError::VaultCrypto(format!(
-                    "failed to base64-decode Windows DPAPI wrapped KEK: {err}"
-                ))
-            })?;
-            let key = dpapi_unprotect(&wrapped, &self.entropy)?;
-
-            return Ok(LoadedMasterKey {
-                key_id: record.key_id,
-                key,
-            });
+            return self.unwrap_existing_record(record);
         }
 
         let key = generate_master_key();
+        let key_id = derive_kek_key_id(&key);
         let wrapped = dpapi_protect(key.as_slice(), &self.entropy)?;
         let record = WrappedKekRecord {
             v: WRAPPED_KEK_SCHEMA_VERSION,
             backend_id: WIN_DPAPI_BACKEND_ID.to_string(),
-            key_id: self.key_id.clone(),
+            key_id: key_id.clone(),
             wrapped_b64: STANDARD.encode(&wrapped),
             created_at: Utc::now(),
         };
         slot.save_wrapped_kek(&record)?;
 
-        Ok(LoadedMasterKey {
-            key_id: record.key_id,
-            key,
-        })
+        Ok(LoadedMasterKey { key_id, key })
     }
 
     fn delete_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<()> {

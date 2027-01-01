@@ -3,7 +3,7 @@
 //! Origin: `ADR 0001` Section 2 (unified pure-Rust AEAD ciphertext format across all platforms).
 //! Purpose / invariant: Every persisted [`SecretEnvelope`] is authenticated with AES-256-GCM
 //! using a fresh 96-bit `OsRng` nonce and unambiguous length-prefixed AAD bound to
-//! `(connector_id, canonical_endpoint_url, credential_epoch)`.
+//! `(v=1, alg, key_id, connector_id, canonical_endpoint_url, credential_epoch)`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -32,7 +32,7 @@ const AES_GCM_NONCE_LEN: usize = 12;
 /// Minimum AES-256-GCM ciphertext length in bytes (128-bit authentication tag).
 const AES_GCM_MIN_CIPHERTEXT_LEN: usize = 16;
 
-/// Domain separation prefix embedded at the start of every envelope AAD buffer.
+/// Domain separation prefix (including envelope version `v1`) embedded at the start of every AAD.
 const AAD_DOMAIN_SEPARATOR: &[u8] = b"polyglot-keyring:secret-envelope:v1";
 
 /// Validates and canonicalizes a remote MCP connector endpoint URL.
@@ -106,22 +106,29 @@ pub fn canonicalize_endpoint_url(
 }
 
 /// Builds a deterministic, unambiguous length-prefixed AAD byte sequence binding
-/// `(connector_id, canonical_endpoint_url, credential_epoch)`.
+/// `(v1, alg, key_id, connector_id, canonical_endpoint_url, credential_epoch)`.
 ///
-/// Length-prefixing every variable-length field prevents delimiter-injection ambiguity across
-/// arbitrary connector identifiers and URLs.
+/// Length-prefixing every variable-length field prevents delimiter-injection ambiguity and
+/// cryptographically authenticates the envelope header fields (`v`, `alg`, `keyId`) alongside the
+/// connector identity, pinned endpoint URL, and credential epoch.
 pub fn build_envelope_aad(
     connector_id: &str,
     canonical_endpoint_url: &str,
     credential_epoch: u64,
+    alg: &str,
+    key_id: &str,
 ) -> Vec<u8> {
     let total_len = (8 + AAD_DOMAIN_SEPARATOR.len())
+        + (8 + alg.len())
+        + (8 + key_id.len())
         + (8 + connector_id.len())
         + (8 + canonical_endpoint_url.len())
         + 8;
     let mut aad = Vec::with_capacity(total_len);
 
     push_len_prefixed(&mut aad, AAD_DOMAIN_SEPARATOR);
+    push_len_prefixed(&mut aad, alg.as_bytes());
+    push_len_prefixed(&mut aad, key_id.as_bytes());
     push_len_prefixed(&mut aad, connector_id.as_bytes());
     push_len_prefixed(&mut aad, canonical_endpoint_url.as_bytes());
     aad.extend_from_slice(&credential_epoch.to_be_bytes());
