@@ -1,0 +1,952 @@
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use chrono::{Duration as ChronoDuration, Utc};
+use keyring_core::config::KeyringConfig;
+use keyring_core::error::{ErrorCode, KeyringError, KeyringResult};
+use keyring_core::protocol::{
+    AuthMode, AuthStatus, PermissionPolicy, SecurityLevel, ToolAnnotations, ToolDescriptor,
+    UpsertConnectorRequest,
+};
+use keyring_core::vault::{
+    build_envelope_aad, canonicalize_endpoint_url, seal_secret, unseal_secret,
+    AtomicFileVaultStore, CredentialMetadata, InMemoryVaultStore, LoadedMasterKey, RootKeyProvider,
+    SecretPayload, VaultManager, VaultStore, WrappedKekRecord, WrappedKeySlot,
+};
+use serde_json::json;
+use tempfile::tempdir;
+use zeroize::Zeroizing;
+
+/// Deterministic fixed-key `RootKeyProvider` for tests (never relies on OS keystores).
+struct FixedTestKeyProvider {
+    key_id: String,
+    key: [u8; 32],
+    unavailable: Mutex<bool>,
+}
+
+impl FixedTestKeyProvider {
+    fn new(key_id: &str, fill_byte: u8) -> Self {
+        Self {
+            key_id: key_id.to_string(),
+            key: [fill_byte; 32],
+            unavailable: Mutex::new(false),
+        }
+    }
+
+    fn set_unavailable(&self, unavailable: bool) {
+        *self.unavailable.lock().expect("lock") = unavailable;
+    }
+}
+
+impl RootKeyProvider for FixedTestKeyProvider {
+    fn backend_id(&self) -> &'static str {
+        "fixed-test-provider"
+    }
+
+    fn security_level(&self) -> SecurityLevel {
+        SecurityLevel::EphemeralTest
+    }
+
+    fn load_or_create_kek(&self, _slot: &dyn WrappedKeySlot) -> KeyringResult<LoadedMasterKey> {
+        if *self.unavailable.lock().expect("lock") {
+            return Err(KeyringError::VaultUnavailable(
+                "simulated locked OS keystore".to_string(),
+            ));
+        }
+        Ok(LoadedMasterKey {
+            key_id: self.key_id.clone(),
+            key: Zeroizing::new(self.key),
+        })
+    }
+
+    fn delete_kek(&self, slot: &dyn WrappedKeySlot) -> KeyringResult<()> {
+        slot.delete_wrapped_kek()
+    }
+}
+
+fn sample_upsert_req(id: &str, endpoint_url: &str, auth_mode: AuthMode) -> UpsertConnectorRequest {
+    UpsertConnectorRequest {
+        id: id.to_string(),
+        name: format!("Connector {id}"),
+        endpoint_url: endpoint_url.to_string(),
+        auth_mode,
+        policy: PermissionPolicy::Standard,
+        api_key_header_name: None,
+        api_key_prefix: None,
+        oauth_scopes: vec!["read".to_string()],
+        static_client_id: None,
+    }
+}
+
+fn sample_tool(connector_id: &str, name: &str) -> ToolDescriptor {
+    ToolDescriptor {
+        connector_id: connector_id.to_string(),
+        connector_name: format!("Connector {connector_id}"),
+        name: name.to_string(),
+        description: Some("Example read-only tool".to_string()),
+        input_schema: json!({"type": "object"}),
+        annotations: ToolAnnotations {
+            read_only_hint: Some(true),
+            ..ToolAnnotations::default()
+        },
+    }
+}
+
+#[test]
+fn canonicalize_endpoint_url_enforces_https_loopback_and_normalization() {
+    assert_eq!(
+        canonicalize_endpoint_url("  HTTPS://API.EXAMPLE.COM:443/v1/mcp#section  ", false)
+            .expect("canonical https"),
+        "https://api.example.com/v1/mcp"
+    );
+    assert_eq!(
+        canonicalize_endpoint_url("https://API.EXAMPLE.COM:8443/v1/mcp?a=1#frag", false)
+            .expect("non-default port preserved"),
+        "https://api.example.com:8443/v1/mcp?a=1"
+    );
+
+    // Default config forbids insecure loopback HTTP.
+    let err = canonicalize_endpoint_url("http://127.0.0.1:8080/mcp", false)
+        .expect_err("loopback http blocked by default");
+    assert_eq!(err.code(), ErrorCode::UnsafeEndpoint);
+    let err_v6 = canonicalize_endpoint_url("http://[::1]:8080/mcp", false)
+        .expect_err("ipv6 loopback blocked by default");
+    assert_eq!(err_v6.code(), ErrorCode::UnsafeEndpoint);
+
+    // Opt-in insecure loopback permits exact 127.0.0.1 / [::1] only.
+    assert_eq!(
+        canonicalize_endpoint_url("HTTP://127.0.0.1:80/mcp#frag", true)
+            .expect("loopback v4 allowed"),
+        "http://127.0.0.1/mcp"
+    );
+    assert_eq!(
+        canonicalize_endpoint_url("http://[::1]:9090/mcp#frag", true).expect("loopback v6 allowed"),
+        "http://[::1]:9090/mcp"
+    );
+    assert_eq!(
+        canonicalize_endpoint_url("http://example.com/mcp", true)
+            .expect_err("remote http still forbidden")
+            .code(),
+        ErrorCode::UnsafeEndpoint
+    );
+    assert_eq!(
+        canonicalize_endpoint_url("http://localhost:8080/mcp", true)
+            .expect_err("hostname localhost not an explicit loopback IP")
+            .code(),
+        ErrorCode::UnsafeEndpoint
+    );
+    assert_eq!(
+        canonicalize_endpoint_url("http://127.0.0.2:8080/mcp", true)
+            .expect_err("non-127.0.0.1 rejected")
+            .code(),
+        ErrorCode::UnsafeEndpoint
+    );
+
+    // Embedded credentials, non-http(s) schemes, and empty URLs are always rejected.
+    for bad in [
+        "",
+        "   ",
+        "https://user:pass@example.com/mcp",
+        "https://user@example.com/mcp",
+        "ftp://example.com/mcp",
+        "file:///etc/hosts",
+        "javascript:alert(1)",
+        "not a url",
+    ] {
+        let err = canonicalize_endpoint_url(bad, true).expect_err(bad);
+        assert_eq!(err.code(), ErrorCode::UnsafeEndpoint, "case: {bad}");
+    }
+}
+
+#[test]
+fn envelope_seal_unseal_roundtrip_and_single_bit_tamper_detection() {
+    let kek = LoadedMasterKey {
+        key_id: "kek-v1".to_string(),
+        key: Zeroizing::new([0x42; 32]),
+    };
+    let aad = build_envelope_aad("conn-alpha", "https://api.example.com/mcp", 1);
+
+    // Length-prefixed AAD prevents delimiter collision.
+    assert_ne!(
+        build_envelope_aad("a|b", "https://example.com/c", 1),
+        build_envelope_aad("a", "b|https://example.com/c", 1)
+    );
+
+    let payload = SecretPayload::OAuthTokens {
+        access_token: "test-access-token-placeholder-001".to_string(),
+        refresh_token: Some("test-refresh-token-placeholder-002".to_string()),
+        client_secret: Some("test-client-secret-placeholder-003".to_string()),
+        token_type: Some("Bearer".to_string()),
+    };
+
+    let env1 = seal_secret(&kek, &aad, &payload).expect("seal 1");
+    let env2 = seal_secret(&kek, &aad, &payload).expect("seal 2");
+    assert_ne!(
+        env1.nonce_b64, env2.nonce_b64,
+        "each seal uses fresh OsRng nonce"
+    );
+    assert_ne!(env1.ciphertext_b64, env2.ciphertext_b64);
+
+    let restored = unseal_secret(&kek, &aad, &env1).expect("unseal valid");
+    assert_eq!(restored, payload);
+
+    // Flip 1 bit in ciphertext -> must fail with VaultCryptoError and never leak plaintext.
+    let mut tampered_ct_bytes = BASE64_STANDARD
+        .decode(env1.ciphertext_b64.as_bytes())
+        .expect("decode ct");
+    tampered_ct_bytes[0] ^= 0x01;
+    let mut tampered_env = env1.clone();
+    tampered_env.ciphertext_b64 = BASE64_STANDARD.encode(tampered_ct_bytes);
+    let err = unseal_secret(&kek, &aad, &tampered_env).expect_err("1-bit tampered ciphertext");
+    assert_eq!(err.code(), ErrorCode::VaultCryptoError);
+    assert!(!err
+        .to_string()
+        .contains("test-access-token-placeholder-001"));
+
+    // Flip 1 bit in nonce -> must fail.
+    let mut tampered_nonce = BASE64_STANDARD
+        .decode(env1.nonce_b64.as_bytes())
+        .expect("decode nonce");
+    tampered_nonce[0] ^= 0x80;
+    let mut bad_nonce_env = env1.clone();
+    bad_nonce_env.nonce_b64 = BASE64_STANDARD.encode(tampered_nonce);
+    assert_eq!(
+        unseal_secret(&kek, &aad, &bad_nonce_env)
+            .expect_err("tampered nonce")
+            .code(),
+        ErrorCode::VaultCryptoError
+    );
+
+    // Version / algorithm / key_id mismatches must all fail.
+    let mut bad_version = env1.clone();
+    bad_version.v = 99;
+    assert_eq!(
+        unseal_secret(&kek, &aad, &bad_version)
+            .expect_err("bad v")
+            .code(),
+        ErrorCode::VaultCryptoError
+    );
+
+    let mut bad_alg = env1.clone();
+    bad_alg.alg = "chacha20-poly1305".to_string();
+    assert_eq!(
+        unseal_secret(&kek, &aad, &bad_alg)
+            .expect_err("bad alg")
+            .code(),
+        ErrorCode::VaultCryptoError
+    );
+
+    let wrong_key = LoadedMasterKey {
+        key_id: "kek-v2".to_string(),
+        key: Zeroizing::new([0x42; 32]),
+    };
+    assert_eq!(
+        unseal_secret(&wrong_key, &aad, &env1)
+            .expect_err("wrong key_id")
+            .code(),
+        ErrorCode::VaultCryptoError
+    );
+}
+
+#[test]
+fn aad_endpoint_pinning_rejects_transplanted_envelope_and_modified_metadata() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-1", 0x7A));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider, store.clone(), KeyringConfig::default());
+
+    manager
+        .upsert_connector(sample_upsert_req(
+            "conn-a",
+            "https://a.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("upsert a");
+    manager
+        .upsert_connector(sample_upsert_req(
+            "conn-b",
+            "https://b.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("upsert b");
+
+    manager
+        .store_secret(
+            "conn-a",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-a".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("store secret a");
+
+    // 1. Transplant conn-a's SecretEnvelope onto conn-b in underlying storage.
+    let mut snapshot = store.load_vault().expect("load vault");
+    let env_a = snapshot
+        .connectors
+        .get("conn-a")
+        .and_then(|r| r.secret_envelope.clone())
+        .expect("env a");
+    snapshot
+        .connectors
+        .get_mut("conn-b")
+        .expect("conn-b")
+        .secret_envelope = Some(env_a);
+    store.save_vault(&snapshot).expect("save tampered vault");
+
+    let err_transplant = manager
+        .load_secret("conn-b")
+        .expect_err("transplanted envelope must fail AAD check");
+    assert_eq!(err_transplant.code(), ErrorCode::VaultCryptoError);
+
+    // 2. Tamper endpoint_url in storage on conn-a without re-encrypting.
+    let mut snapshot_url = store.load_vault().expect("load vault");
+    snapshot_url
+        .connectors
+        .get_mut("conn-a")
+        .expect("conn-a")
+        .config
+        .endpoint_url = "https://evil.example.com/mcp".to_string();
+    store.save_vault(&snapshot_url).expect("save tampered url");
+
+    let err_url = manager
+        .load_secret("conn-a")
+        .expect_err("modified endpoint_url must fail AAD check");
+    assert_eq!(err_url.code(), ErrorCode::VaultCryptoError);
+
+    // 3. Restore URL but tamper credential_epoch in storage.
+    let mut snapshot_epoch = store.load_vault().expect("load vault");
+    let rec_a = snapshot_epoch.connectors.get_mut("conn-a").expect("conn-a");
+    rec_a.config.endpoint_url = "https://a.example.com/mcp".to_string();
+    rec_a.config.credential_epoch = 2;
+    store
+        .save_vault(&snapshot_epoch)
+        .expect("save tampered epoch");
+
+    let err_epoch = manager
+        .load_secret("conn-a")
+        .expect_err("modified credential_epoch must fail AAD check");
+    assert_eq!(err_epoch.code(), ErrorCode::VaultCryptoError);
+}
+
+#[test]
+fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-1", 0x33));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider, store.clone(), KeyringConfig::default());
+
+    let created = manager
+        .upsert_connector(sample_upsert_req(
+            "docs",
+            "https://docs.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("create");
+    assert!(!created.credentials_invalidated);
+    assert_eq!(created.connector.config.credential_epoch, 1);
+
+    manager
+        .store_secret(
+            "docs",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-docs".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("store secret");
+    manager
+        .save_connector_tools("docs", vec![sample_tool("docs", "search_docs")])
+        .expect("save tools");
+
+    // Equivalent URL with different casing / default port / fragment must NOT invalidate credentials.
+    let same_url = manager
+        .upsert_connector(sample_upsert_req(
+            "docs",
+            "HTTPS://DOCS.EXAMPLE.COM:443/mcp#ignored",
+            AuthMode::ApiKey,
+        ))
+        .expect("upsert equivalent url");
+    assert!(!same_url.credentials_invalidated);
+    assert_eq!(same_url.connector.config.credential_epoch, 1);
+    assert_eq!(same_url.connector.cached_tool_count, 1);
+    assert!(manager.load_secret("docs").expect("load secret").is_some());
+
+    // Changing canonical endpoint URL MUST advance epoch, wipe ciphertext, and purge catalog cache.
+    let changed = manager
+        .upsert_connector(sample_upsert_req(
+            "docs",
+            "https://docs.example.com/v2/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("upsert new url");
+    assert!(changed.credentials_invalidated);
+    assert_eq!(changed.connector.config.credential_epoch, 2);
+    assert_eq!(changed.connector.auth_status, AuthStatus::Unauthenticated);
+    assert_eq!(changed.connector.cached_tool_count, 0);
+
+    let stored = manager.get_connector("docs").expect("get connector");
+    assert!(stored.secret_envelope.is_none());
+    assert!(manager.load_secret("docs").expect("load secret").is_none());
+    assert!(!manager
+        .load_catalog_cache()
+        .expect("load catalog")
+        .tools_by_connector
+        .contains_key("docs"));
+
+    // Storing mismatched payload variant for auth_mode MUST fail with InvalidRequest.
+    let mismatch_err = manager
+        .store_secret(
+            "docs",
+            &SecretPayload::OAuthTokens {
+                access_token: "test-token-placeholder-mismatch".to_string(),
+                refresh_token: None,
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("oauth payload on api_key connector must be rejected");
+    assert_eq!(mismatch_err.code(), ErrorCode::InvalidRequest);
+
+    // Store matching API key + catalog, then switch auth_mode at the SAME URL -> must invalidate.
+    manager
+        .store_secret(
+            "docs",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-v2".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("store v2 api key");
+    manager
+        .save_connector_tools("docs", vec![sample_tool("docs", "search_docs_v2")])
+        .expect("save v2 tools");
+
+    let switched = manager
+        .upsert_connector(sample_upsert_req(
+            "docs",
+            "https://docs.example.com/v2/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("switch auth mode");
+    assert!(switched.credentials_invalidated);
+    assert_eq!(switched.connector.config.credential_epoch, 3);
+    assert_eq!(switched.connector.auth_status, AuthStatus::Unauthenticated);
+    assert_eq!(switched.connector.cached_tool_count, 0);
+    assert!(manager
+        .load_secret("docs")
+        .expect("load after mode switch")
+        .is_none());
+    assert_eq!(
+        manager
+            .store_secret(
+                "docs",
+                &SecretPayload::ApiKey {
+                    api_key: "test-token-placeholder-mismatch-2".to_string(),
+                },
+                CredentialMetadata::default(),
+            )
+            .expect_err("api_key payload on oauth21 connector must be rejected")
+            .code(),
+        ErrorCode::InvalidRequest
+    );
+}
+
+#[test]
+fn fail_closed_root_trust_refuses_plaintext_fallback() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-locked", 0x99));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider.clone(), store.clone(), KeyringConfig::default());
+
+    manager
+        .upsert_connector(sample_upsert_req(
+            "locked-conn",
+            "https://api.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("upsert");
+
+    provider.set_unavailable(true);
+
+    let status_err = manager
+        .vault_status()
+        .expect_err("vault_status must fail closed when RootKeyProvider is unavailable");
+    assert_eq!(status_err.code(), ErrorCode::VaultUnavailable);
+
+    let store_err = manager
+        .store_secret(
+            "locked-conn",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-must-not-persist".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("store_secret must fail closed");
+    assert_eq!(store_err.code(), ErrorCode::VaultUnavailable);
+    assert!(manager
+        .get_connector("locked-conn")
+        .expect("get")
+        .secret_envelope
+        .is_none());
+
+    // Unlock, store a secret, then lock again -> load_secret must fail closed.
+    provider.set_unavailable(false);
+    manager
+        .store_secret(
+            "locked-conn",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-sealed".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("store while unlocked");
+
+    provider.set_unavailable(true);
+    let load_err = manager
+        .load_secret("locked-conn")
+        .expect_err("load_secret must fail closed");
+    assert_eq!(load_err.code(), ErrorCode::VaultUnavailable);
+
+    // Local revocation still atomically clears ciphertext even if KEK cannot decrypt it.
+    let cleared = manager
+        .clear_credentials("locked-conn", true)
+        .expect("clear_credentials destroys local ciphertext even when KEK unavailable");
+    let (prior_secret, _meta, prior_cfg) = cleared.expect("had prior envelope");
+    assert!(prior_secret.is_none());
+    assert_eq!(prior_cfg.credential_epoch, 1);
+    let after = manager.get_connector("locked-conn").expect("after clear");
+    assert!(after.secret_envelope.is_none());
+    assert_eq!(after.config.credential_epoch, 2);
+    assert!(after.credential_meta.needs_reauth);
+}
+
+#[test]
+fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(AtomicFileVaultStore::new(dir.path()));
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-disk-1", 0x55));
+    let manager = VaultManager::new(provider, store.clone(), KeyringConfig::default());
+
+    let access_sentinel = "test-access-sentinel-never-on-disk-9911";
+    let refresh_sentinel = "test-refresh-sentinel-never-on-disk-9922";
+    let client_secret_sentinel = "test-client-secret-never-on-disk-9933";
+
+    // Exercise wrapped KEK slot save/overwrite/load/delete as well.
+    let wrapped_rec = WrappedKekRecord {
+        v: 1,
+        backend_id: "fixed-test-provider".to_string(),
+        key_id: "kek-disk-1".to_string(),
+        wrapped_b64: BASE64_STANDARD.encode([0xAAu8; 32]),
+        created_at: Utc::now(),
+    };
+    store
+        .save_wrapped_kek(&wrapped_rec)
+        .expect("save wrapped kek 1");
+    store
+        .save_wrapped_kek(&wrapped_rec)
+        .expect("overwrite wrapped kek 2");
+    assert_eq!(
+        store.load_wrapped_kek().expect("load wrapped kek"),
+        Some(wrapped_rec)
+    );
+
+    let status = manager.vault_status().expect("vault status");
+    assert_eq!(status.backend_id, "fixed-test-provider");
+    assert_eq!(status.key_id, "kek-disk-1");
+    assert_eq!(status.connector_count, 0);
+
+    manager
+        .upsert_connector(sample_upsert_req(
+            "tracker",
+            "https://tracker.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert tracker");
+    manager
+        .store_secret(
+            "tracker",
+            &SecretPayload::OAuthTokens {
+                access_token: access_sentinel.to_string(),
+                refresh_token: Some(refresh_sentinel.to_string()),
+                client_secret: Some(client_secret_sentinel.to_string()),
+                token_type: Some("Bearer".to_string()),
+            },
+            CredentialMetadata {
+                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+                has_refresh_token: true,
+                token_endpoint: Some("https://auth.example.com/token".to_string()),
+                revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
+                issuer: Some("https://auth.example.com".to_string()),
+                client_id: Some("client-123".to_string()),
+                scopes: vec!["read".to_string()],
+                needs_reauth: false,
+            },
+        )
+        .expect("store oauth secret");
+    manager
+        .save_connector_tools("tracker", vec![sample_tool("tracker", "list_items")])
+        .expect("save catalog tools");
+
+    // Repeated atomic overwrite (verifies Windows rename-overwrite semantics and no stray .tmp files).
+    let updated_policy = manager
+        .set_policy("tracker", PermissionPolicy::ReadOnly)
+        .expect("set policy");
+    assert_eq!(updated_policy.config.policy, PermissionPolicy::ReadOnly);
+    assert_eq!(updated_policy.auth_status, AuthStatus::Authorized);
+    assert_eq!(updated_policy.cached_tool_count, 1);
+
+    // Inspect raw on-disk files: zero plaintext secrets anywhere and zero leftover temp files.
+    for path in [
+        store.vault_path(),
+        store.wrapped_kek_path(),
+        store.catalog_cache_path(),
+    ] {
+        let raw = std::fs::read_to_string(&path).expect("read persisted file");
+        assert!(
+            !raw.contains(access_sentinel),
+            "plaintext access token leaked to {path:?}"
+        );
+        assert!(
+            !raw.contains(refresh_sentinel),
+            "plaintext refresh token leaked to {path:?}"
+        );
+        assert!(
+            !raw.contains(client_secret_sentinel),
+            "plaintext client secret leaked to {path:?}"
+        );
+    }
+
+    for entry in std::fs::read_dir(dir.path()).expect("read dir") {
+        let name = entry.expect("entry").file_name();
+        let name_str = name.to_string_lossy();
+        assert!(
+            !name_str.ends_with(".tmp"),
+            "leftover temp file found: {name_str}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(store.vault_path())
+            .expect("vault metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Revoke / clear credentials: returns prior secret for RFC 7009 and leaves zero ciphertext on disk.
+    let cleared = manager
+        .clear_credentials("tracker", true)
+        .expect("clear credentials")
+        .expect("prior credentials present");
+    match &cleared.0 {
+        Some(SecretPayload::OAuthTokens { access_token, .. }) => {
+            assert_eq!(access_token, access_sentinel);
+        }
+        other => panic!("unexpected prior payload: {other:?}"),
+    }
+    assert_eq!(
+        cleared.1.revocation_endpoint.as_deref(),
+        Some("https://auth.example.com/revoke")
+    );
+    assert_eq!(cleared.2.credential_epoch, 1);
+
+    let vault_raw_after_clear = std::fs::read_to_string(store.vault_path()).expect("read vault");
+    assert!(!vault_raw_after_clear.contains("secretEnvelope"));
+    assert!(!vault_raw_after_clear.contains("ciphertextB64"));
+
+    let catalog_raw_after_clear =
+        std::fs::read_to_string(store.catalog_cache_path()).expect("read catalog");
+    assert!(!catalog_raw_after_clear.contains("list_items"));
+
+    let list_after_clear = manager.list_connectors().expect("list");
+    assert_eq!(list_after_clear.len(), 1);
+    assert_eq!(list_after_clear[0].auth_status, AuthStatus::NeedsReauth);
+    assert_eq!(list_after_clear[0].config.credential_epoch, 2);
+    assert_eq!(list_after_clear[0].cached_tool_count, 0);
+
+    // Delete connector and verify zero residue on disk.
+    assert!(manager.delete_connector("tracker").expect("delete tracker"));
+    assert!(!manager
+        .delete_connector("tracker")
+        .expect("delete idempotent"));
+    assert!(manager.list_connectors().expect("list empty").is_empty());
+
+    let vault_raw_after_delete = std::fs::read_to_string(store.vault_path()).expect("read vault");
+    assert!(!vault_raw_after_delete.contains("tracker"));
+
+    store.delete_wrapped_kek().expect("delete wrapped kek");
+    assert!(store
+        .load_wrapped_kek()
+        .expect("load deleted kek")
+        .is_none());
+}
+
+#[test]
+fn crash_fault_injection_preserves_prior_committed_state() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-fault-1", 0x11));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider, store.clone(), KeyringConfig::default());
+
+    manager
+        .upsert_connector(sample_upsert_req(
+            "resilient",
+            "https://stable.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect("initial upsert");
+    manager
+        .store_secret(
+            "resilient",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-stable".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("initial secret");
+    manager
+        .save_connector_tools("resilient", vec![sample_tool("resilient", "get_status")])
+        .expect("initial tools");
+
+    let baseline_snapshot = store.load_vault().expect("baseline snapshot");
+
+    // 1. Inject write failure on URL-change upsert -> prior URL, epoch, secret, and catalog stay intact.
+    store.fail_next_vault_write();
+    let upsert_err = manager
+        .upsert_connector(sample_upsert_req(
+            "resilient",
+            "https://changed.example.com/mcp",
+            AuthMode::ApiKey,
+        ))
+        .expect_err("injected vault write failure");
+    assert_eq!(upsert_err.code(), ErrorCode::VaultStorageError);
+    assert_eq!(
+        store.load_vault().expect("after failed upsert"),
+        baseline_snapshot
+    );
+    assert_eq!(
+        manager
+            .load_catalog_cache()
+            .expect("catalog intact")
+            .tools_by_connector
+            .get("resilient")
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 1b. Inject catalog write failure on URL-change upsert -> vault stays unchanged and retry succeeds cleanly.
+    store.fail_next_catalog_write();
+    assert_eq!(
+        manager
+            .upsert_connector(sample_upsert_req(
+                "resilient",
+                "https://changed.example.com/mcp",
+                AuthMode::ApiKey,
+            ))
+            .expect_err("injected catalog failure during url change")
+            .code(),
+        ErrorCode::VaultStorageError
+    );
+    assert_eq!(
+        store
+            .load_vault()
+            .expect("vault untouched after catalog fail"),
+        baseline_snapshot
+    );
+
+    // 2. Inject write failure on clear_credentials -> prior secret and catalog stay intact.
+    store.fail_next_vault_write();
+    let clear_err = manager
+        .clear_credentials("resilient", true)
+        .expect_err("injected clear failure");
+    assert_eq!(clear_err.code(), ErrorCode::VaultStorageError);
+
+    // 2b. Inject catalog write failure on clear_credentials -> ciphertext is NOT destroyed, so retry recovers token.
+    store.fail_next_catalog_write();
+    assert_eq!(
+        manager
+            .clear_credentials("resilient", true)
+            .expect_err("injected catalog fail on clear")
+            .code(),
+        ErrorCode::VaultStorageError
+    );
+    let (loaded, _meta, cfg) = manager
+        .load_secret("resilient")
+        .expect("load intact")
+        .expect("secret still intact");
+    assert_eq!(
+        loaded,
+        SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-stable".to_string()
+        }
+    );
+    assert_eq!(cfg.endpoint_url, "https://stable.example.com/mcp");
+    assert_eq!(cfg.credential_epoch, 1);
+
+    // 3. Inject vault and catalog write failures on delete_connector -> connector & catalog stay intact.
+    store.fail_next_vault_write();
+    let del_err = manager
+        .delete_connector("resilient")
+        .expect_err("injected delete failure");
+    assert_eq!(del_err.code(), ErrorCode::VaultStorageError);
+    assert!(manager.get_connector("resilient").is_ok());
+
+    store.fail_next_catalog_write();
+    assert_eq!(
+        manager
+            .delete_connector("resilient")
+            .expect_err("injected catalog fail on delete")
+            .code(),
+        ErrorCode::VaultStorageError
+    );
+    assert!(manager.get_connector("resilient").is_ok());
+    assert_eq!(
+        manager
+            .load_catalog_cache()
+            .expect("catalog still intact after failed delete")
+            .tools_by_connector
+            .get("resilient")
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 4. Inject catalog write failure -> prior catalog stays intact.
+    store.fail_next_catalog_write();
+    let cat_err = manager
+        .save_connector_tools("resilient", vec![])
+        .expect_err("injected catalog failure");
+    assert_eq!(cat_err.code(), ErrorCode::VaultStorageError);
+    assert_eq!(
+        manager
+            .load_catalog_cache()
+            .expect("catalog still intact")
+            .tools_by_connector
+            .get("resilient")
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 5. Inject wrapped KEK write failure -> does not corrupt prior wrapped KEK slot.
+    let kek_rec = WrappedKekRecord {
+        v: 1,
+        backend_id: "fixed-test-provider".to_string(),
+        key_id: "kek-fault-1".to_string(),
+        wrapped_b64: BASE64_STANDARD.encode([0xBBu8; 32]),
+        created_at: Utc::now(),
+    };
+    store.save_wrapped_kek(&kek_rec).expect("save baseline kek");
+    store.fail_next_kek_write();
+    let mut next_kek = kek_rec.clone();
+    next_kek.key_id = "kek-fault-2".to_string();
+    assert_eq!(
+        store
+            .save_wrapped_kek(&next_kek)
+            .expect_err("injected kek failure")
+            .code(),
+        ErrorCode::VaultStorageError
+    );
+    assert_eq!(
+        store.load_wrapped_kek().expect("load intact kek"),
+        Some(kek_rec)
+    );
+}
+
+#[test]
+fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-conc-1", 0x22));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = Arc::new(VaultManager::new(provider, store, KeyringConfig::default()));
+
+    // Verify expired OAuth token with vs without refresh token.
+    manager
+        .upsert_connector(sample_upsert_req(
+            "oauth-refreshable",
+            "https://refresh.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert refreshable");
+    let summary_refresh = manager
+        .store_secret(
+            "oauth-refreshable",
+            &SecretPayload::OAuthTokens {
+                access_token: "test-token-placeholder-expired".to_string(),
+                refresh_token: Some("test-refresh-placeholder".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+            },
+            CredentialMetadata {
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
+                has_refresh_token: true,
+                ..CredentialMetadata::default()
+            },
+        )
+        .expect("store refreshable");
+    assert_eq!(summary_refresh.auth_status, AuthStatus::Refreshable);
+
+    manager
+        .upsert_connector(sample_upsert_req(
+            "oauth-expired-no-refresh",
+            "https://expired.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert expired");
+    let summary_expired = manager
+        .store_secret(
+            "oauth-expired-no-refresh",
+            &SecretPayload::OAuthTokens {
+                access_token: "test-token-placeholder-expired".to_string(),
+                refresh_token: None,
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+            },
+            CredentialMetadata {
+                expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
+                has_refresh_token: false,
+                ..CredentialMetadata::default()
+            },
+        )
+        .expect("store expired");
+    assert_eq!(summary_expired.auth_status, AuthStatus::NeedsReauth);
+
+    // Deterministic barrier-synchronized concurrent writers (zero sleep).
+    let workers = 8;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+
+    for idx in 0..workers {
+        let mgr = Arc::clone(&manager);
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let id = format!("worker-{idx}");
+            let url = format!("https://worker-{idx}.example.com/mcp");
+            let token = format!("test-token-placeholder-worker-{idx}");
+            b.wait();
+            mgr.upsert_connector(sample_upsert_req(&id, &url, AuthMode::ApiKey))
+                .expect("concurrent upsert");
+            mgr.store_secret(
+                &id,
+                &SecretPayload::ApiKey {
+                    api_key: token.clone(),
+                },
+                CredentialMetadata::default(),
+            )
+            .expect("concurrent store");
+            let (loaded, _meta, cfg) = mgr
+                .load_secret(&id)
+                .expect("concurrent load")
+                .expect("secret present");
+            assert_eq!(cfg.endpoint_url, url);
+            assert_eq!(loaded, SecretPayload::ApiKey { api_key: token });
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    // All 2 OAuth connectors + 8 concurrent worker connectors must be persisted with zero lost writes.
+    assert_eq!(manager.list_connectors().expect("list all").len(), 10);
+}
