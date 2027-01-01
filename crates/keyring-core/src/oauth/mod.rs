@@ -13,10 +13,14 @@ pub mod pkce;
 pub mod refresh;
 pub mod revoke;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
+use url::form_urlencoded;
 use url::{Host, Url};
+use zeroize::Zeroizing;
 
 use crate::config::KeyringConfig;
 use crate::error::{KeyringError, KeyringResult};
@@ -35,7 +39,7 @@ pub use pkce::{generate_oauth_state, PkceChallenge, PKCE_METHOD_S256};
 pub use refresh::{
     RefreshContext, RefreshOutcome, RefreshTrigger, RefreshableCredential, SingleFlightRefresher,
 };
-pub use revoke::revoke_remote_tokens;
+pub use revoke::{revoke_remote_tokens, revoke_remote_tokens_with_params, RevokeTokensParams};
 
 /// Builds a hardened [`reqwest::Client`] for OAuth 2.1 endpoints.
 ///
@@ -176,4 +180,34 @@ pub(crate) fn sanitize_oauth_error_code(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Returns `true` when the client is configured for RFC 6749 §2.3.1 `client_secret_basic`
+/// authentication and both `client_id` and `client_secret` are non-empty.
+pub(crate) fn uses_client_secret_basic(
+    auth_method: Option<&str>,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> bool {
+    auth_method.is_some_and(|m| m.trim().eq_ignore_ascii_case("client_secret_basic"))
+        && client_id.is_some_and(|id| !id.trim().is_empty())
+        && client_secret.is_some_and(|sec| !sec.is_empty())
+}
+
+/// Encodes an HTTP Basic `Authorization` header value per RFC 6749 §2.3.1
+/// (`application/x-www-form-urlencoded` encoding of `client_id` and `client_secret` prior to
+/// Base64 encoding) using zeroized temporary buffers.
+pub(crate) fn build_client_secret_basic_header(
+    client_id: &str,
+    client_secret: &str,
+) -> Zeroizing<String> {
+    let encoded_id: String = form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
+    let encoded_secret = Zeroizing::new(
+        form_urlencoded::byte_serialize(client_secret.as_bytes()).collect::<String>(),
+    );
+    let combined = Zeroizing::new(format!("{encoded_id}:{}", encoded_secret.as_str()));
+    Zeroizing::new(format!(
+        "Basic {}",
+        BASE64_STANDARD.encode(combined.as_bytes())
+    ))
 }

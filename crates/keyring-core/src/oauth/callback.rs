@@ -398,6 +398,23 @@ async fn handle_connection(
         }
     }
 
+    // Require matching CSRF `state` BEFORE treating any `/callback` hit as terminal.
+    // Local noise or stray probes with missing/wrong `state` receive 400 Bad Request while
+    // keeping the listener alive for the legitimate browser redirect (or timeout).
+    let received_state = match state {
+        Some(s) if constant_time_eq(expected_state.as_bytes(), s.as_bytes()) => s,
+        _ => {
+            let _ = write_http_response(
+                stream,
+                "400 Bad Request",
+                "text/html; charset=utf-8",
+                HTML_ERROR,
+            )
+            .await;
+            return None;
+        }
+    };
+
     if let Some(err_code) = error_param {
         let _ = write_http_response(
             stream,
@@ -412,22 +429,6 @@ async fn handle_connection(
             "authorization server returned callback error ({detail})"
         ))));
     }
-
-    let received_state = match state {
-        Some(s) if constant_time_eq(expected_state.as_bytes(), s.as_bytes()) => s,
-        _ => {
-            let _ = write_http_response(
-                stream,
-                "400 Bad Request",
-                "text/html; charset=utf-8",
-                HTML_ERROR,
-            )
-            .await;
-            return Some(Err(KeyringError::OAuth(
-                "OAuth callback state mismatch".to_string(),
-            )));
-        }
-    };
 
     let received_code = match code.filter(|c| !c.trim().is_empty()) {
         Some(c) => c,

@@ -8,7 +8,7 @@
 //!   `crate::oauth::callback`.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -19,8 +19,8 @@ use crate::oauth::callback::OAuthCallbackResult;
 use crate::oauth::discovery::AuthorizationServerMetadata;
 use crate::oauth::pkce::PkceChallenge;
 use crate::oauth::{
-    constant_time_eq, extract_sanitized_oauth_error_code, read_bounded_body,
-    validate_oauth_endpoint_url,
+    build_client_secret_basic_header, constant_time_eq, extract_sanitized_oauth_error_code,
+    read_bounded_body, uses_client_secret_basic, validate_oauth_endpoint_url,
 };
 
 /// Upper clamp (10 years) on upstream `expires_in` seconds to prevent `chrono::Duration` overflow.
@@ -110,12 +110,16 @@ impl std::fmt::Debug for AuthorizationCodeExchangeParams<'_> {
 ///
 /// Redacts `client_secret` and `refresh_token` in [`std::fmt::Debug`].
 pub struct RefreshTokenExchangeParams<'a> {
+    /// Optional owning connector identifier attached to `KeyringError::AuthRequired` on `invalid_grant`.
+    pub connector_id: Option<&'a str>,
     /// Authorization server's `token_endpoint` URL.
     pub token_endpoint: &'a str,
     /// Registered OAuth `client_id`.
     pub client_id: &'a str,
     /// Optional confidential `client_secret`.
     pub client_secret: Option<&'a str>,
+    /// Optional token endpoint auth method (`"client_secret_basic"`, `"client_secret_post"`, or `"none"`).
+    pub token_endpoint_auth_method: Option<&'a str>,
     /// Current rotating OAuth `refresh_token`.
     pub refresh_token: &'a str,
     /// Optional RFC 8707 `resource` indicator.
@@ -125,9 +129,14 @@ pub struct RefreshTokenExchangeParams<'a> {
 impl std::fmt::Debug for RefreshTokenExchangeParams<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RefreshTokenExchangeParams")
+            .field("connector_id", &self.connector_id)
             .field("token_endpoint", &self.token_endpoint)
             .field("client_id", &self.client_id)
             .field("has_client_secret", &self.client_secret.is_some())
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
             .field("refresh_token", &"[REDACTED]")
             .field("resource", &self.resource)
             .finish()
@@ -384,35 +393,69 @@ pub async fn exchange_authorization_code(
     }
 
     let token_url = validate_oauth_endpoint_url(&params.metadata.token_endpoint, config)?;
+    let use_basic = uses_client_secret_basic(
+        Some(&params.client.token_endpoint_auth_method),
+        Some(&params.client.client_id),
+        params.client.client_secret.as_deref(),
+    );
+    let basic_auth = if use_basic {
+        Some(build_client_secret_basic_header(
+            &params.client.client_id,
+            params.client.client_secret.as_deref().unwrap_or_default(),
+        ))
+    } else {
+        None
+    };
 
     let encoded_body = {
         let mut form = form_urlencoded::Serializer::new(String::new());
         form.append_pair("grant_type", "authorization_code");
         form.append_pair("code", &params.callback.code);
         form.append_pair("redirect_uri", params.redirect_uri);
-        form.append_pair("client_id", &params.client.client_id);
         form.append_pair("code_verifier", params.pkce_verifier);
         if !params.resource.trim().is_empty() {
             form.append_pair("resource", params.resource);
         }
-        if let Some(secret) = params
-            .client
-            .client_secret
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            form.append_pair("client_secret", secret);
+        if !use_basic {
+            form.append_pair("client_id", &params.client.client_id);
+            if let Some(secret) = params
+                .client
+                .client_secret
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                form.append_pair("client_secret", secret);
+            }
         }
         form.finish()
     };
 
-    post_token_request(http, config, token_url, encoded_body, None).await
+    post_token_request(
+        http,
+        config,
+        token_url,
+        encoded_body,
+        basic_auth.as_deref().map(String::as_str),
+        None,
+    )
+    .await
+    .map_err(|err| match err {
+        TokenEndpointError::InvalidGrant { status } => KeyringError::OAuth(format!(
+            "token endpoint rejected request: HTTP {status} (invalid_grant)"
+        )),
+        TokenEndpointError::Other(e) => e,
+    })
 }
 
 /// Exchanges a refresh token for a fresh access token (and optional rotated refresh token).
 ///
-/// If the authorization server omits `refresh_token` in its response, the prior `refresh_token`
-/// is preserved automatically so callers never accidentally erase a reusable refresh token.
+/// - When the authorization server responds with a client-error `invalid_grant` (expired or
+///   revoked refresh token), maps cleanly to [`KeyringError::AuthRequired`] so callers prompt
+///   interactive re-authorization without leaking secret material.
+/// - Network errors, timeouts, 5xx responses, and non-`invalid_grant` errors stay
+///   [`KeyringError::OAuth`] so transient failures never trigger false re-auth prompts.
+/// - If the authorization server omits `refresh_token` in its response, the prior `refresh_token`
+///   is preserved automatically.
 pub async fn exchange_refresh_token(
     http: &reqwest::Client,
     config: &KeyringConfig,
@@ -430,14 +473,29 @@ pub async fn exchange_refresh_token(
     }
 
     let token_url = validate_oauth_endpoint_url(params.token_endpoint, config)?;
+    let use_basic = uses_client_secret_basic(
+        params.token_endpoint_auth_method,
+        Some(params.client_id),
+        params.client_secret,
+    );
+    let basic_auth = if use_basic {
+        Some(build_client_secret_basic_header(
+            params.client_id,
+            params.client_secret.unwrap_or_default(),
+        ))
+    } else {
+        None
+    };
 
     let encoded_body = {
         let mut form = form_urlencoded::Serializer::new(String::new());
         form.append_pair("grant_type", "refresh_token");
         form.append_pair("refresh_token", params.refresh_token);
-        form.append_pair("client_id", params.client_id);
-        if let Some(secret) = params.client_secret.filter(|s| !s.is_empty()) {
-            form.append_pair("client_secret", secret);
+        if !use_basic {
+            form.append_pair("client_id", params.client_id);
+            if let Some(secret) = params.client_secret.filter(|s| !s.is_empty()) {
+                form.append_pair("client_secret", secret);
+            }
         }
         if let Some(res) = params.resource.map(str::trim).filter(|s| !s.is_empty()) {
             form.append_pair("resource", res);
@@ -450,9 +508,22 @@ pub async fn exchange_refresh_token(
         config,
         token_url,
         encoded_body,
+        basic_auth.as_deref().map(String::as_str),
         Some(params.refresh_token),
     )
     .await
+    .map_err(|err| match err {
+        TokenEndpointError::InvalidGrant { .. } => KeyringError::AuthRequired {
+            connector_id: params.connector_id.unwrap_or("unknown").to_string(),
+            reason: "OAuth refresh token expired or revoked (invalid_grant); interactive re-authorization required".to_string(),
+        },
+        TokenEndpointError::Other(e) => e,
+    })
+}
+
+enum TokenEndpointError {
+    InvalidGrant { status: u16 },
+    Other(KeyringError),
 }
 
 async fn post_token_request(
@@ -460,37 +531,54 @@ async fn post_token_request(
     config: &KeyringConfig,
     token_url: url::Url,
     encoded_body: String,
+    basic_auth_header: Option<&str>,
     fallback_refresh_token: Option<&str>,
-) -> KeyringResult<OAuthTokenGrant> {
-    let resp = http
+) -> Result<OAuthTokenGrant, TokenEndpointError> {
+    let mut req = http
         .post(token_url)
         .header(ACCEPT, "application/json")
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(encoded_body)
-        .send()
-        .await
-        .map_err(|err| KeyringError::OAuth(format!("token endpoint request failed: {err}")))?;
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(auth_val) = basic_auth_header {
+        req = req.header(AUTHORIZATION, auth_val);
+    }
+
+    let resp = req.body(encoded_body).send().await.map_err(|err| {
+        TokenEndpointError::Other(KeyringError::OAuth(format!(
+            "token endpoint request failed: {err}"
+        )))
+    })?;
 
     let status = resp.status();
-    let body = read_bounded_body(resp, config.max_upstream_response_bytes).await?;
+    let body = read_bounded_body(resp, config.max_upstream_response_bytes)
+        .await
+        .map_err(TokenEndpointError::Other)?;
 
     if !status.is_success() {
-        let err_detail = match extract_sanitized_oauth_error_code(&body) {
+        let parsed_code = extract_sanitized_oauth_error_code(&body);
+        if status.is_client_error() && parsed_code.as_deref() == Some("invalid_grant") {
+            return Err(TokenEndpointError::InvalidGrant {
+                status: status.as_u16(),
+            });
+        }
+        let err_detail = match parsed_code {
             Some(code) => format!("HTTP {} ({code})", status.as_u16()),
             None => format!("HTTP {}", status.as_u16()),
         };
-        return Err(KeyringError::OAuth(format!(
+        return Err(TokenEndpointError::Other(KeyringError::OAuth(format!(
             "token endpoint rejected request: {err_detail}"
-        )));
+        ))));
     }
 
-    let parsed: TokenEndpointResponse = serde_json::from_slice(&body)
-        .map_err(|_| KeyringError::OAuth("invalid token endpoint response JSON".to_string()))?;
+    let parsed: TokenEndpointResponse = serde_json::from_slice(&body).map_err(|_| {
+        TokenEndpointError::Other(KeyringError::OAuth(
+            "invalid token endpoint response JSON".to_string(),
+        ))
+    })?;
 
     if parsed.access_token.trim().is_empty() {
-        return Err(KeyringError::OAuth(
+        return Err(TokenEndpointError::Other(KeyringError::OAuth(
             "token endpoint returned an empty access_token".to_string(),
-        ));
+        )));
     }
 
     let expires_at = parsed.expires_in.map(|secs| {

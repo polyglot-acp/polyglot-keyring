@@ -10,6 +10,10 @@
 //!   rotated `refresh_token` or triggers upstream reuse detection. Concurrent waiters share that
 //!   single flight's persisted credential directly (coalescing to 1 upstream call even when
 //!   `expires_in <= refresh_lead_window`).
+//! - **401 non-stale guarantee:** A `RefreshTrigger::Unauthorized` caller that joins a concurrent
+//!   `ExpiringSoon` flight which returned the same rejected token without refreshing automatically
+//!   re-contends (bounded to at most 2 attempts) for a genuine upstream refresh, and fails closed
+//!   with `AuthRequired` if the budget is exhausted or upstream re-issues the same rejected token.
 //!
 //! - **Upstream callers:** `crate::gateway` and `oauth` concurrency tests.
 //! - **Downstream callees:** `tokio::sync::watch`, `chrono`, `zeroize`, `crate::oauth::client`.
@@ -27,6 +31,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::config::KeyringConfig;
 use crate::error::{KeyringError, KeyringResult};
 use crate::oauth::client::{exchange_refresh_token, OAuthTokenGrant, RefreshTokenExchangeParams};
+
+/// Hard upper bound on single-flight attempts for `RefreshTrigger::Unauthorized` callers
+/// (1 initial join/lead + at most 1 fresh re-attempt if a joined `ExpiringSoon` flight returned
+/// the rejected access token without refreshing). Prevents infinite loops if an upstream server
+/// repeatedly re-issues the same rejected token.
+const MAX_UNAUTHORIZED_FLIGHT_ATTEMPTS: usize = 2;
 
 /// Decrypted OAuth credential snapshot operated on inside the single-flight refresh task.
 ///
@@ -51,6 +61,9 @@ pub struct RefreshableCredential {
     pub client_id: String,
     /// Optional confidential `client_secret`.
     pub client_secret: Option<String>,
+    /// Optional token endpoint auth method (`"client_secret_basic"`, `"client_secret_post"`, or `"none"`).
+    #[zeroize(skip)]
+    pub token_endpoint_auth_method: Option<String>,
     /// Optional RFC 8707 `resource` indicator.
     #[zeroize(skip)]
     pub resource: Option<String>,
@@ -71,6 +84,10 @@ impl std::fmt::Debug for RefreshableCredential {
             .field("expires_at", &self.expires_at)
             .field("client_id", &self.client_id)
             .field("has_client_secret", &self.client_secret.is_some())
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
             .field("token_type", &self.token_type)
             .finish()
     }
@@ -109,6 +126,7 @@ impl RefreshableCredential {
             token_endpoint: self.token_endpoint.clone(),
             client_id: self.client_id.clone(),
             client_secret: self.client_secret.clone(),
+            token_endpoint_auth_method: self.token_endpoint_auth_method.clone(),
             resource: self.resource.clone(),
             scopes: next_scopes,
             token_type: grant.token_type.clone(),
@@ -291,7 +309,10 @@ impl SingleFlightRefresher {
     /// 3. Concurrent callers join the active flight's `watch` channel and receive the persisted
     ///    credential directly (`refreshed: false`) without issuing duplicate upstream requests—
     ///    even when the upstream AS issues short-lived tokens (`expires_in <= lead_window`).
-    /// 4. Distinct `connector_id` values run completely concurrently without mutual blocking.
+    /// 4. If a `RefreshTrigger::Unauthorized` caller joins an `ExpiringSoon` flight that returned
+    ///    the same rejected token without refreshing, it re-contends once (bounded by
+    ///    `MAX_UNAUTHORIZED_FLIGHT_ATTEMPTS = 2`) for a genuine upstream refresh.
+    /// 5. Distinct `connector_id` values run completely concurrently without mutual blocking.
     pub async fn refresh_if_needed<LoadFn, LoadFut, RefreshFn, RefreshFut, PersistFn, PersistFut>(
         &self,
         ctx: RefreshContext<'_>,
@@ -301,11 +322,74 @@ impl SingleFlightRefresher {
         persist_updated: PersistFn,
     ) -> KeyringResult<RefreshOutcome>
     where
-        LoadFn: FnOnce() -> LoadFut + Send + 'static,
+        LoadFn: Fn() -> LoadFut + Send + Sync + 'static,
         LoadFut: Future<Output = KeyringResult<RefreshableCredential>> + Send + 'static,
-        RefreshFn: FnOnce(RefreshableCredential) -> RefreshFut + Send + 'static,
+        RefreshFn: Fn(RefreshableCredential) -> RefreshFut + Send + Sync + 'static,
         RefreshFut: Future<Output = KeyringResult<OAuthTokenGrant>> + Send + 'static,
-        PersistFn: FnOnce(RefreshableCredential) -> PersistFut + Send + 'static,
+        PersistFn: Fn(RefreshableCredential) -> PersistFut + Send + Sync + 'static,
+        PersistFut: Future<Output = KeyringResult<()>> + Send + 'static,
+    {
+        let load_current = Arc::new(load_current);
+        let perform_refresh = Arc::new(perform_refresh);
+        let persist_updated = Arc::new(persist_updated);
+
+        let max_attempts = match &ctx.trigger {
+            RefreshTrigger::ExpiringSoon => 1,
+            RefreshTrigger::Unauthorized { .. } => MAX_UNAUTHORIZED_FLIGHT_ATTEMPTS,
+        };
+
+        for attempt in 0..max_attempts {
+            let (outcome, flight_performed_refresh) = self
+                .run_single_attempt(
+                    &ctx,
+                    lead_window,
+                    Arc::clone(&load_current),
+                    Arc::clone(&perform_refresh),
+                    Arc::clone(&persist_updated),
+                )
+                .await?;
+
+            let returned_rejected_token = match &ctx.trigger {
+                RefreshTrigger::ExpiringSoon => false,
+                RefreshTrigger::Unauthorized {
+                    rejected_access_token,
+                } => outcome.credential.access_token == rejected_access_token.as_str(),
+            };
+
+            if !returned_rejected_token {
+                return Ok(outcome);
+            }
+
+            // If an upstream refresh already executed and still returned the rejected token, or
+            // if we exhausted the bounded re-attempt budget, fail closed with AuthRequired.
+            if flight_performed_refresh || attempt + 1 >= max_attempts {
+                return Err(KeyringError::AuthRequired {
+                    connector_id: ctx.connector_id.to_string(),
+                    reason: "OAuth refresh did not yield a fresh access token after 401; interactive re-authorization required".to_string(),
+                });
+            }
+        }
+
+        Err(KeyringError::AuthRequired {
+            connector_id: ctx.connector_id.to_string(),
+            reason: "OAuth refresh attempt budget exhausted after 401; interactive re-authorization required".to_string(),
+        })
+    }
+
+    async fn run_single_attempt<LoadFn, LoadFut, RefreshFn, RefreshFut, PersistFn, PersistFut>(
+        &self,
+        ctx: &RefreshContext<'_>,
+        lead_window: Duration,
+        load_current: Arc<LoadFn>,
+        perform_refresh: Arc<RefreshFn>,
+        persist_updated: Arc<PersistFn>,
+    ) -> KeyringResult<(RefreshOutcome, bool)>
+    where
+        LoadFn: Fn() -> LoadFut + Send + Sync + 'static,
+        LoadFut: Future<Output = KeyringResult<RefreshableCredential>> + Send + 'static,
+        RefreshFn: Fn(RefreshableCredential) -> RefreshFut + Send + Sync + 'static,
+        RefreshFut: Future<Output = KeyringResult<OAuthTokenGrant>> + Send + 'static,
+        PersistFn: Fn(RefreshableCredential) -> PersistFut + Send + Sync + 'static,
         PersistFut: Future<Output = KeyringResult<()>> + Send + 'static,
     {
         // If a prior flight for a *different* epoch is finishing on this connector, wait for it
@@ -365,7 +449,7 @@ impl SingleFlightRefresher {
                 let req = OwnedRefreshRequest {
                     connector_id: ctx.connector_id.to_string(),
                     expected_epoch: ctx.expected_epoch,
-                    trigger: ctx.trigger,
+                    trigger: ctx.trigger.clone(),
                     lead_window,
                     now: ctx.now,
                 };
@@ -419,33 +503,43 @@ impl SingleFlightRefresher {
         persist_updated: PersistFn,
     ) -> KeyringResult<RefreshOutcome>
     where
-        LoadFn: FnOnce() -> LoadFut + Send + 'static,
+        LoadFn: Fn() -> LoadFut + Send + Sync + 'static,
         LoadFut: Future<Output = KeyringResult<RefreshableCredential>> + Send + 'static,
-        PersistFn: FnOnce(RefreshableCredential) -> PersistFut + Send + 'static,
+        PersistFn: Fn(RefreshableCredential) -> PersistFut + Send + Sync + 'static,
         PersistFut: Future<Output = KeyringResult<()>> + Send + 'static,
     {
         let http_cloned = http.clone();
         let config_cloned = config.clone();
         let lead_window = config.refresh_lead_window;
+        let connector_id_owned = ctx.connector_id.to_string();
 
         self.refresh_if_needed(
             ctx,
             lead_window,
             load_current,
-            move |current| async move {
-                let refresh_token = current.refresh_token.clone().unwrap_or_default();
-                exchange_refresh_token(
-                    &http_cloned,
-                    &config_cloned,
-                    &RefreshTokenExchangeParams {
-                        token_endpoint: &current.token_endpoint,
-                        client_id: &current.client_id,
-                        client_secret: current.client_secret.as_deref(),
-                        refresh_token: &refresh_token,
-                        resource: current.resource.as_deref(),
-                    },
-                )
-                .await
+            move |current| {
+                let http_inner = http_cloned.clone();
+                let config_inner = config_cloned.clone();
+                let connector_id_inner = connector_id_owned.clone();
+                async move {
+                    let refresh_token = current.refresh_token.clone().unwrap_or_default();
+                    exchange_refresh_token(
+                        &http_inner,
+                        &config_inner,
+                        &RefreshTokenExchangeParams {
+                            connector_id: Some(&connector_id_inner),
+                            token_endpoint: &current.token_endpoint,
+                            client_id: &current.client_id,
+                            client_secret: current.client_secret.as_deref(),
+                            token_endpoint_auth_method: current
+                                .token_endpoint_auth_method
+                                .as_deref(),
+                            refresh_token: &refresh_token,
+                            resource: current.resource.as_deref(),
+                        },
+                    )
+                    .await
+                }
             },
             persist_updated,
         )
@@ -456,7 +550,7 @@ impl SingleFlightRefresher {
 async fn await_flight(
     mut rx: watch::Receiver<FlightChannelValue>,
     is_leader: bool,
-) -> KeyringResult<RefreshOutcome> {
+) -> KeyringResult<(RefreshOutcome, bool)> {
     let completed = rx
         .wait_for(|val| val.is_some())
         .await
@@ -467,10 +561,13 @@ async fn await_flight(
         .expect("wait_for guaranteed Some");
 
     match completed {
-        Ok(output) => Ok(RefreshOutcome {
-            credential: output.credential,
-            refreshed: is_leader && output.performed_refresh,
-        }),
+        Ok(output) => Ok((
+            RefreshOutcome {
+                credential: output.credential,
+                refreshed: is_leader && output.performed_refresh,
+            },
+            output.performed_refresh,
+        )),
         Err(err) => Err(err.into_keyring()),
     }
 }
@@ -485,16 +582,16 @@ struct OwnedRefreshRequest {
 
 async fn execute_single_flight<LoadFn, LoadFut, RefreshFn, RefreshFut, PersistFn, PersistFut>(
     req: OwnedRefreshRequest,
-    load_current: LoadFn,
-    perform_refresh: RefreshFn,
-    persist_updated: PersistFn,
+    load_current: Arc<LoadFn>,
+    perform_refresh: Arc<RefreshFn>,
+    persist_updated: Arc<PersistFn>,
 ) -> KeyringResult<FlightOutput>
 where
-    LoadFn: FnOnce() -> LoadFut,
+    LoadFn: Fn() -> LoadFut,
     LoadFut: Future<Output = KeyringResult<RefreshableCredential>>,
-    RefreshFn: FnOnce(RefreshableCredential) -> RefreshFut,
+    RefreshFn: Fn(RefreshableCredential) -> RefreshFut,
     RefreshFut: Future<Output = KeyringResult<OAuthTokenGrant>>,
-    PersistFn: FnOnce(RefreshableCredential) -> PersistFut,
+    PersistFn: Fn(RefreshableCredential) -> PersistFut,
     PersistFut: Future<Output = KeyringResult<()>>,
 {
     let current = load_current().await?;

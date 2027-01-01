@@ -4,19 +4,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use keyring_core::config::KeyringConfig;
 use keyring_core::error::ErrorCode;
 use keyring_core::oauth::{
     build_authorization_url, build_oauth_http_client, discover_oauth_metadata,
-    exchange_authorization_code, generate_oauth_state, parse_www_authenticate_resource_metadata,
-    register_dynamic_client, revoke_remote_tokens, validate_oauth_endpoint_url,
-    AuthorizationCodeExchangeParams, AuthorizationRequestParams, AuthorizationServerMetadata,
-    LoopbackCallbackHandle, OAuthCallbackResult, OAuthTokenGrant, PkceChallenge,
-    ProtectedResourceMetadata, RefreshContext, RefreshTrigger, RefreshableCredential,
-    SingleFlightRefresher, PKCE_METHOD_S256,
+    exchange_authorization_code, exchange_refresh_token, generate_oauth_state,
+    parse_www_authenticate_resource_metadata, register_dynamic_client, revoke_remote_tokens,
+    revoke_remote_tokens_with_params, validate_oauth_endpoint_url, AuthorizationCodeExchangeParams,
+    AuthorizationRequestParams, AuthorizationServerMetadata, LoopbackCallbackHandle,
+    OAuthCallbackResult, OAuthTokenGrant, PkceChallenge, ProtectedResourceMetadata, RefreshContext,
+    RefreshTokenExchangeParams, RefreshTrigger, RefreshableCredential, RegisteredOAuthClient,
+    RevokeTokensParams, SingleFlightRefresher, PKCE_METHOD_S256,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -49,12 +50,18 @@ struct MockOAuthState {
     token_calls: AtomicUsize,
     refresh_calls: AtomicUsize,
     revoke_calls: Mutex<Vec<(String, String)>>,
+    token_auth_headers: Mutex<Vec<Option<String>>>,
+    token_form_bodies: Mutex<Vec<HashMap<String, String>>>,
+    revoke_auth_headers: Mutex<Vec<Option<String>>>,
+    revoke_form_bodies: Mutex<Vec<HashMap<String, String>>>,
     issued_codes: Mutex<HashMap<String, IssuedAuthCode>>,
     // Strict refresh token rotation state:
     active_refresh_token: Mutex<String>,
     consumed_refresh_tokens: Mutex<HashSet<String>>,
     rotation_counter: AtomicUsize,
     refresh_expires_in_secs: u64,
+    refresh_error_override: Mutex<Option<(String, String)>>,
+    sticky_refresh_access_token: Option<String>,
     family_compromised: AtomicBool,
     // Optional deterministic pause hook after consuming a refresh token (for cancellation tests):
     on_refresh_consumed: Option<Arc<Notify>>,
@@ -69,11 +76,17 @@ impl Default for MockOAuthState {
             token_calls: AtomicUsize::new(0),
             refresh_calls: AtomicUsize::new(0),
             revoke_calls: Mutex::new(Vec::new()),
+            token_auth_headers: Mutex::new(Vec::new()),
+            token_form_bodies: Mutex::new(Vec::new()),
+            revoke_auth_headers: Mutex::new(Vec::new()),
+            revoke_form_bodies: Mutex::new(Vec::new()),
             issued_codes: Mutex::new(HashMap::new()),
             active_refresh_token: Mutex::new(String::new()),
             consumed_refresh_tokens: Mutex::new(HashSet::new()),
             rotation_counter: AtomicUsize::new(0),
             refresh_expires_in_secs: 3600,
+            refresh_error_override: Mutex::new(None),
+            sticky_refresh_access_token: None,
             family_compromised: AtomicBool::new(false),
             on_refresh_consumed: None,
             release_refresh_response: None,
@@ -149,7 +162,14 @@ impl Drop for MockOAuthServer {
     }
 }
 
-async fn read_full_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+struct MockHttpRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+async fn read_full_http_request(stream: &mut TcpStream) -> Option<MockHttpRequest> {
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end;
@@ -172,12 +192,16 @@ async fn read_full_http_request(stream: &mut TcpStream) -> Option<(String, Strin
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
 
+    let mut headers = HashMap::new();
     let mut content_len = 0usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_len = val.parse().unwrap_or(0);
             }
+            headers.insert(key, val);
         }
     }
 
@@ -190,7 +214,12 @@ async fn read_full_http_request(stream: &mut TcpStream) -> Option<(String, Strin
     }
 
     let body = buf[header_end..(header_end + content_len).min(buf.len())].to_vec();
-    Some((method, target, body))
+    Some(MockHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
 }
 
 async fn send_mock_response(
@@ -215,9 +244,15 @@ async fn send_mock_response(
 }
 
 async fn handle_mock_http(mut stream: TcpStream, base_url: &str, state: Arc<MockOAuthState>) {
-    let Some((method, target, body)) = read_full_http_request(&mut stream).await else {
+    let Some(req) = read_full_http_request(&mut stream).await else {
         return;
     };
+    let MockHttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    } = req;
 
     let parsed_url = Url::parse(&format!("{base_url}{target}")).expect("parse mock target");
     let path = parsed_url.path();
@@ -480,13 +515,24 @@ async fn handle_mock_http(mut stream: TcpStream, base_url: &str, state: Arc<Mock
             state.token_calls.fetch_add(1, Ordering::SeqCst);
             let form: HashMap<String, String> =
                 url::form_urlencoded::parse(&body).into_owned().collect();
+            let auth_header = headers.get("authorization").cloned();
+            state
+                .token_auth_headers
+                .lock()
+                .unwrap()
+                .push(auth_header.clone());
+            state.token_form_bodies.lock().unwrap().push(form.clone());
 
             match form.get("grant_type").map(String::as_str) {
                 Some("authorization_code") => {
                     let code = form.get("code").cloned().unwrap_or_default();
                     let verifier = form.get("code_verifier").cloned().unwrap_or_default();
                     let redirect_uri = form.get("redirect_uri").cloned().unwrap_or_default();
-                    let client_id = form.get("client_id").cloned().unwrap_or_default();
+                    let client_id = form
+                        .get("client_id")
+                        .cloned()
+                        .or_else(|| auth_header.as_deref().and_then(decode_basic_auth_client_id))
+                        .unwrap_or_default();
                     let resource = form.get("resource").cloned().unwrap_or_default();
 
                     let issued = state.issued_codes.lock().unwrap().remove(&code);
@@ -541,6 +587,19 @@ async fn handle_mock_http(mut stream: TcpStream, base_url: &str, state: Arc<Mock
                     state.refresh_calls.fetch_add(1, Ordering::SeqCst);
                     let provided_rt = form.get("refresh_token").cloned().unwrap_or_default();
 
+                    let err_override = state.refresh_error_override.lock().unwrap().clone();
+                    if let Some((status_line, err_body)) = err_override {
+                        send_mock_response(
+                            &mut stream,
+                            &status_line,
+                            &[],
+                            "application/json",
+                            &err_body,
+                        )
+                        .await;
+                        return;
+                    }
+
                     if state.family_compromised.load(Ordering::SeqCst) {
                         send_mock_response(
                             &mut stream,
@@ -563,7 +622,10 @@ async fn handle_mock_http(mut stream: TcpStream, base_url: &str, state: Arc<Mock
                             None
                         } else {
                             let gen = state.rotation_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                            let next_access = format!("at-rotated-{gen}");
+                            let next_access = state
+                                .sticky_refresh_access_token
+                                .clone()
+                                .unwrap_or_else(|| format!("at-rotated-{gen}"));
                             let next_refresh = format!("rt-rotated-{gen}");
                             consumed.insert(provided_rt);
                             *active = next_refresh.clone();
@@ -622,6 +684,12 @@ async fn handle_mock_http(mut stream: TcpStream, base_url: &str, state: Arc<Mock
         ("POST", "/revoke") => {
             let form: HashMap<String, String> =
                 url::form_urlencoded::parse(&body).into_owned().collect();
+            state
+                .revoke_auth_headers
+                .lock()
+                .unwrap()
+                .push(headers.get("authorization").cloned());
+            state.revoke_form_bodies.lock().unwrap().push(form.clone());
             let token = form.get("token").cloned().unwrap_or_default();
             let hint = form.get("token_type_hint").cloned().unwrap_or_default();
             state.revoke_calls.lock().unwrap().push((hint, token));
@@ -631,6 +699,17 @@ async fn handle_mock_http(mut stream: TcpStream, base_url: &str, state: Arc<Mock
             send_mock_response(&mut stream, "404 Not Found", &[], "text/plain", "not found").await;
         }
     }
+}
+
+fn decode_basic_auth_client_id(header_val: &str) -> Option<String> {
+    let encoded = header_val.strip_prefix("Basic ")?;
+    let decoded = BASE64_STANDARD.decode(encoded).ok()?;
+    let decoded_str = String::from_utf8(decoded).ok()?;
+    let (raw_id, _) = decoded_str.split_once(':')?;
+    let pair = format!("id={raw_id}");
+    url::form_urlencoded::parse(pair.as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
 }
 
 #[test]
@@ -1139,31 +1218,51 @@ async fn security_negatives_reject_state_mismatch_iss_tampering_and_error_callba
     assert_eq!(err_missing_iss.code(), ErrorCode::OAuthError);
     assert_eq!(server.state.token_calls.load(Ordering::SeqCst), 0);
 
-    // 4. Loopback callback state mismatch returns 400 HTML, rejects, and closes port
+    // 4. Loopback callback noise resilience: mismatched/missing state returns 400 and keeps
+    //    listening until the genuine matching-state callback completes, then closes the port.
     let cb1 = LoopbackCallbackHandle::bind("good-state".to_string(), cfg.oauth_callback_timeout)
         .await
         .expect("bind cb1");
     let cb1_port = cb1.port();
-    let resp1 = http
+    for noise_query in [
+        "code=noise&state=wrong-state",
+        "code=noise-no-state",
+        "error=access_denied",
+        "error=access_denied&state=wrong-state",
+    ] {
+        let noise_resp = http
+            .get(format!(
+                "http://127.0.0.1:{cb1_port}/callback?{noise_query}"
+            ))
+            .send()
+            .await
+            .expect("send mismatched-state noise");
+        assert_eq!(noise_resp.status().as_u16(), 400);
+    }
+
+    let ok_resp = http
         .get(format!(
-            "http://127.0.0.1:{cb1_port}/callback?code=abc&state=wrong-state"
+            "http://127.0.0.1:{cb1_port}/callback?code=valid-code-after-noise&state=good-state"
         ))
         .send()
         .await
-        .expect("send bad state");
-    assert_eq!(resp1.status().as_u16(), 400);
-    let err_cb1 = cb1.wait().await.expect_err("cb1 must reject bad state");
-    assert_eq!(err_cb1.code(), ErrorCode::OAuthError);
+        .expect("send valid matching-state callback");
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    let cb1_res = cb1
+        .wait()
+        .await
+        .expect("listener must survive mismatched-state noise and deliver valid callback");
+    assert_eq!(cb1_res.code, "valid-code-after-noise");
     assert!(TcpStream::connect(("127.0.0.1", cb1_port)).await.is_err());
 
-    // 5. Loopback callback error query returns non-secret error (never reflects sensitive description)
+    // 5. Loopback callback error query with matching state returns non-secret error (never reflects sensitive description)
     let cb2 = LoopbackCallbackHandle::bind("state-err".to_string(), cfg.oauth_callback_timeout)
         .await
         .expect("bind cb2");
     let cb2_port = cb2.port();
     let resp2 = http
         .get(format!(
-            "http://127.0.0.1:{cb2_port}/callback?error=access_denied&error_description=secret-token-leak-sentinel"
+            "http://127.0.0.1:{cb2_port}/callback?error=access_denied&state=state-err&error_description=secret-token-leak-sentinel"
         ))
         .send()
         .await
@@ -1175,6 +1274,7 @@ async fn security_negatives_reject_state_mismatch_iss_tampering_and_error_callba
     assert_eq!(err_cb2.code(), ErrorCode::OAuthError);
     assert!(err_cb2.to_string().contains("access_denied"));
     assert!(!err_cb2.to_string().contains("secret-token-leak-sentinel"));
+    assert!(TcpStream::connect(("127.0.0.1", cb2_port)).await.is_err());
 }
 
 #[tokio::test]
@@ -1287,6 +1387,7 @@ async fn single_flight_refresh_coalesces_10_concurrent_callers_under_strict_toke
         token_endpoint: format!("{}/token", server.base_url),
         client_id: "dcr-client-001".to_string(),
         client_secret: None,
+        token_endpoint_auth_method: None,
         resource: Some(format!("{}/mcp", server.base_url)),
         scopes: vec!["read".to_string()],
         token_type: "Bearer".to_string(),
@@ -1315,10 +1416,16 @@ async fn single_flight_refresh_coalesces_10_concurrent_callers_under_strict_toke
                     trigger: RefreshTrigger::ExpiringSoon,
                     now,
                 },
-                move || async move { Ok(load_store.read().await.clone()) },
-                move |updated| async move {
-                    *save_store.write().await = updated;
-                    Ok(())
+                move || {
+                    let load_store = Arc::clone(&load_store);
+                    async move { Ok(load_store.read().await.clone()) }
+                },
+                move |updated| {
+                    let save_store = Arc::clone(&save_store);
+                    async move {
+                        *save_store.write().await = updated;
+                        Ok(())
+                    }
                 },
             )
             .await
@@ -1376,10 +1483,16 @@ async fn single_flight_refresh_coalesces_10_concurrent_callers_under_strict_toke
                     },
                     now,
                 },
-                move || async move { Ok(load_store.read().await.clone()) },
-                move |updated| async move {
-                    *save_store.write().await = updated;
-                    Ok(())
+                move || {
+                    let load_store = Arc::clone(&load_store);
+                    async move { Ok(load_store.read().await.clone()) }
+                },
+                move |updated| {
+                    let save_store = Arc::clone(&save_store);
+                    async move {
+                        *save_store.write().await = updated;
+                        Ok(())
+                    }
                 },
             )
             .await
@@ -1434,6 +1547,7 @@ async fn single_flight_refresh_is_cancellation_safe_and_coalesces_short_ttl_toke
         token_endpoint: format!("{}/token", server.base_url),
         client_id: "dcr-client-001".to_string(),
         client_secret: None,
+        token_endpoint_auth_method: None,
         resource: None,
         scopes: vec!["read".to_string()],
         token_type: "Bearer".to_string(),
@@ -1455,10 +1569,16 @@ async fn single_flight_refresh_is_cancellation_safe_and_coalesces_short_ttl_toke
                 trigger: RefreshTrigger::ExpiringSoon,
                 now,
             },
-            move || async move { Ok(ls.read().await.clone()) },
-            move |u| async move {
-                *ss.write().await = u;
-                Ok(())
+            move || {
+                let ls = Arc::clone(&ls);
+                async move { Ok(ls.read().await.clone()) }
+            },
+            move |u| {
+                let ss = Arc::clone(&ss);
+                async move {
+                    *ss.write().await = u;
+                    Ok(())
+                }
             },
         )
         .await
@@ -1484,10 +1604,16 @@ async fn single_flight_refresh_is_cancellation_safe_and_coalesces_short_ttl_toke
                 trigger: RefreshTrigger::ExpiringSoon,
                 now,
             },
-            move || async move { Ok(ls.read().await.clone()) },
-            move |u| async move {
-                *ss.write().await = u;
-                Ok(())
+            move || {
+                let ls = Arc::clone(&ls);
+                async move { Ok(ls.read().await.clone()) }
+            },
+            move |u| {
+                let ss = Arc::clone(&ss);
+                async move {
+                    *ss.write().await = u;
+                    Ok(())
+                }
             },
         )
         .await
@@ -1532,6 +1658,7 @@ async fn single_flight_refresh_is_cancellation_safe_and_coalesces_short_ttl_toke
         token_endpoint: format!("{}/token", short_ttl_server.base_url),
         client_id: "dcr-client-001".to_string(),
         client_secret: None,
+        token_endpoint_auth_method: None,
         resource: None,
         scopes: vec![],
         token_type: "Bearer".to_string(),
@@ -1558,10 +1685,16 @@ async fn single_flight_refresh_is_cancellation_safe_and_coalesces_short_ttl_toke
                     trigger: RefreshTrigger::ExpiringSoon,
                     now,
                 },
-                move || async move { Ok(ls.read().await.clone()) },
-                move |u| async move {
-                    *ss.write().await = u;
-                    Ok(())
+                move || {
+                    let ls = Arc::clone(&ls);
+                    async move { Ok(ls.read().await.clone()) }
+                },
+                move |u| {
+                    let ss = Arc::clone(&ss);
+                    async move {
+                        *ss.write().await = u;
+                        Ok(())
+                    }
                 },
             )
             .await
@@ -1596,6 +1729,7 @@ async fn single_flight_isolates_distinct_connectors_preserves_unrotated_rt_and_g
         token_endpoint: "https://auth.example.com/token".to_string(),
         client_id: "client-1".to_string(),
         client_secret: None,
+        token_endpoint_auth_method: None,
         resource: None,
         scopes: vec!["read".to_string()],
         token_type: "Bearer".to_string(),
@@ -1618,18 +1752,25 @@ async fn single_flight_isolates_distinct_connectors_preserves_unrotated_rt_and_g
                 now,
             },
             Duration::from_secs(60),
-            move || async move { Ok(cred_a) },
-            move |_cur| async move {
-                a_entered_tx.notify_one();
-                release_a_rx.notified().await;
-                Ok(OAuthTokenGrant {
-                    access_token: "at-a-new".to_string(),
-                    // Simulate AS not rotating refresh_token
-                    refresh_token: None,
-                    expires_at: Some(now + ChronoDuration::hours(1)),
-                    scopes: vec![],
-                    token_type: "Bearer".to_string(),
-                })
+            move || {
+                let cred_a = cred_a.clone();
+                async move { Ok(cred_a) }
+            },
+            move |_cur| {
+                let a_entered_tx = Arc::clone(&a_entered_tx);
+                let release_a_rx = Arc::clone(&release_a_rx);
+                async move {
+                    a_entered_tx.notify_one();
+                    release_a_rx.notified().await;
+                    Ok(OAuthTokenGrant {
+                        access_token: "at-a-new".to_string(),
+                        // Simulate AS not rotating refresh_token
+                        refresh_token: None,
+                        expires_at: Some(now + ChronoDuration::hours(1)),
+                        scopes: vec![],
+                        token_type: "Bearer".to_string(),
+                    })
+                }
             },
             |_| async move { Ok(()) },
         )
@@ -1650,7 +1791,10 @@ async fn single_flight_isolates_distinct_connectors_preserves_unrotated_rt_and_g
                 now,
             },
             Duration::from_secs(60),
-            move || async move { Ok(cred_b) },
+            move || {
+                let cred_b = cred_b.clone();
+                async move { Ok(cred_b) }
+            },
             move |_| async move {
                 Ok(OAuthTokenGrant {
                     access_token: "at-b-new".to_string(),
@@ -1691,13 +1835,493 @@ async fn single_flight_isolates_distinct_connectors_preserves_unrotated_rt_and_g
                 now,
             },
             Duration::from_secs(60),
-            move || async move { Ok(cred_epoch2) },
+            move || {
+                let cred_epoch2 = cred_epoch2.clone();
+                async move { Ok(cred_epoch2) }
+            },
             |_| async move { unreachable!("must not call upstream on epoch mismatch") },
             |_| async move { unreachable!("must not persist on epoch mismatch") },
         )
         .await
         .expect_err("epoch mismatch must fail closed");
     assert_eq!(epoch_err.code(), ErrorCode::AuthRequired);
+}
+
+#[tokio::test]
+async fn refresh_error_mapping_distinguishes_invalid_grant_from_transient_failures() {
+    let server = MockOAuthServer::start(MockOAuthState::default()).await;
+    let cfg = loopback_test_config();
+    let http = build_oauth_http_client(&cfg).expect("http client");
+    let refresher = SingleFlightRefresher::new();
+    let now = Utc::now();
+
+    let make_store = |token_endpoint: String| {
+        Arc::new(RwLock::new(RefreshableCredential {
+            credential_epoch: 1,
+            access_token: "at-expired-sentinel".to_string(),
+            refresh_token: Some("rt-revoked-sentinel".to_string()),
+            expires_at: Some(now - ChronoDuration::seconds(30)),
+            token_endpoint,
+            client_id: "dcr-client-001".to_string(),
+            client_secret: Some("cs-secret-sentinel".to_string()),
+            token_endpoint_auth_method: None,
+            resource: None,
+            scopes: vec!["read".to_string()],
+            token_type: "Bearer".to_string(),
+        }))
+    };
+
+    // 1. Upstream `invalid_grant` (expired/revoked refresh token) -> ErrorCode::AuthRequired (secret-safe)
+    *server.state.refresh_error_override.lock().unwrap() = Some((
+        "400 Bad Request".to_string(),
+        r#"{"error":"invalid_grant","error_description":"rt-revoked-sentinel expired"}"#
+            .to_string(),
+    ));
+    let store1 = make_store(format!("{}/token", server.base_url));
+    let ls1 = Arc::clone(&store1);
+    let ss1 = Arc::clone(&store1);
+    let err_invalid_grant = refresher
+        .refresh_with_http(
+            &http,
+            &cfg,
+            RefreshContext {
+                connector_id: "conn-revoked",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::ExpiringSoon,
+                now,
+            },
+            move || {
+                let ls1 = Arc::clone(&ls1);
+                async move { Ok(ls1.read().await.clone()) }
+            },
+            move |u| {
+                let ss1 = Arc::clone(&ss1);
+                async move {
+                    *ss1.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("invalid_grant must fail");
+    assert_eq!(err_invalid_grant.code(), ErrorCode::AuthRequired);
+    let rendered = err_invalid_grant.to_string();
+    assert!(rendered.contains("conn-revoked"));
+    assert!(!rendered.contains("rt-revoked-sentinel"));
+    assert!(!rendered.contains("at-expired-sentinel"));
+    assert!(!rendered.contains("cs-secret-sentinel"));
+
+    // 2. Upstream 503 transient failure -> stays ErrorCode::OAuthError (never false re-auth)
+    *server.state.refresh_error_override.lock().unwrap() = Some((
+        "503 Service Unavailable".to_string(),
+        r#"{"error":"temporarily_unavailable"}"#.to_string(),
+    ));
+    let store2 = make_store(format!("{}/token", server.base_url));
+    let ls2 = Arc::clone(&store2);
+    let ss2 = Arc::clone(&store2);
+    let err_503 = refresher
+        .refresh_with_http(
+            &http,
+            &cfg,
+            RefreshContext {
+                connector_id: "conn-503",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::ExpiringSoon,
+                now,
+            },
+            move || {
+                let ls2 = Arc::clone(&ls2);
+                async move { Ok(ls2.read().await.clone()) }
+            },
+            move |u| {
+                let ss2 = Arc::clone(&ss2);
+                async move {
+                    *ss2.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("503 must fail");
+    assert_eq!(err_503.code(), ErrorCode::OAuthError);
+
+    // 3. Upstream 500 even if body mentions invalid_grant -> stays ErrorCode::OAuthError
+    *server.state.refresh_error_override.lock().unwrap() = Some((
+        "500 Internal Server Error".to_string(),
+        r#"{"error":"invalid_grant"}"#.to_string(),
+    ));
+    let store3 = make_store(format!("{}/token", server.base_url));
+    let ls3 = Arc::clone(&store3);
+    let ss3 = Arc::clone(&store3);
+    let err_500 = refresher
+        .refresh_with_http(
+            &http,
+            &cfg,
+            RefreshContext {
+                connector_id: "conn-500",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::ExpiringSoon,
+                now,
+            },
+            move || {
+                let ls3 = Arc::clone(&ls3);
+                async move { Ok(ls3.read().await.clone()) }
+            },
+            move |u| {
+                let ss3 = Arc::clone(&ss3);
+                async move {
+                    *ss3.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("500 must fail");
+    assert_eq!(err_500.code(), ErrorCode::OAuthError);
+
+    // 4. Network connection failure -> stays ErrorCode::OAuthError
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = dead_listener.local_addr().expect("addr").port();
+    drop(dead_listener);
+
+    let store4 = make_store(format!("http://127.0.0.1:{dead_port}/token"));
+    let ls4 = Arc::clone(&store4);
+    let ss4 = Arc::clone(&store4);
+    let err_net = refresher
+        .refresh_with_http(
+            &http,
+            &cfg,
+            RefreshContext {
+                connector_id: "conn-net",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::ExpiringSoon,
+                now,
+            },
+            move || {
+                let ls4 = Arc::clone(&ls4);
+                async move { Ok(ls4.read().await.clone()) }
+            },
+            move |u| {
+                let ss4 = Arc::clone(&ss4);
+                async move {
+                    *ss4.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("network error must fail");
+    assert_eq!(err_net.code(), ErrorCode::OAuthError);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unauthorized_joining_non_refreshing_expiring_soon_flight_recontends_once_and_bounds_loop()
+{
+    let server = MockOAuthServer::start(MockOAuthState {
+        active_refresh_token: Mutex::new("rt-x-0".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let cfg = loopback_test_config();
+    let http = Arc::new(build_oauth_http_client(&cfg).expect("http client"));
+    let refresher = Arc::new(SingleFlightRefresher::new());
+    let now = Utc::now();
+
+    // Token X is NOT near expiry (1 hour remaining), yet upstream rejected it with 401 for Caller B.
+    let store = Arc::new(RwLock::new(RefreshableCredential {
+        credential_epoch: 1,
+        access_token: "token-X".to_string(),
+        refresh_token: Some("rt-x-0".to_string()),
+        expires_at: Some(now + ChronoDuration::hours(1)),
+        token_endpoint: format!("{}/token", server.base_url),
+        client_id: "dcr-client-001".to_string(),
+        client_secret: None,
+        token_endpoint_auth_method: None,
+        resource: None,
+        scopes: vec!["read".to_string()],
+        token_type: "Bearer".to_string(),
+    }));
+
+    let a_in_load = Arc::new(Notify::new());
+    let release_a_load = Arc::new(Notify::new());
+
+    // Caller A enters with `ExpiringSoon` and pauses deterministically inside `load_current`.
+    let r_a = Arc::clone(&refresher);
+    let h_a = Arc::clone(&http);
+    let c_a = cfg.clone();
+    let s_a = Arc::clone(&store);
+    let a_in_load_tx = Arc::clone(&a_in_load);
+    let release_a_rx = Arc::clone(&release_a_load);
+    let caller_a = tokio::spawn(async move {
+        let ls = Arc::clone(&s_a);
+        let ss = Arc::clone(&s_a);
+        r_a.refresh_with_http(
+            &h_a,
+            &c_a,
+            RefreshContext {
+                connector_id: "conn-401-join",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::ExpiringSoon,
+                now,
+            },
+            move || {
+                let ls = Arc::clone(&ls);
+                let entered = Arc::clone(&a_in_load_tx);
+                let release = Arc::clone(&release_a_rx);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(ls.read().await.clone())
+                }
+            },
+            move |u| {
+                let ss = Arc::clone(&ss);
+                async move {
+                    *ss.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+    });
+
+    // Wait deterministically until Caller A owns the in-flight slot and is paused inside `load`.
+    a_in_load.notified().await;
+
+    // Caller B enters with `Unauthorized("token-X")` and joins Caller A's in-flight watch channel.
+    let b_started = Arc::new(Notify::new());
+    let r_b = Arc::clone(&refresher);
+    let h_b = Arc::clone(&http);
+    let c_b = cfg.clone();
+    let s_b = Arc::clone(&store);
+    let b_started_tx = Arc::clone(&b_started);
+    let caller_b = tokio::spawn(async move {
+        b_started_tx.notify_one();
+        let ls = Arc::clone(&s_b);
+        let ss = Arc::clone(&s_b);
+        r_b.refresh_with_http(
+            &h_b,
+            &c_b,
+            RefreshContext {
+                connector_id: "conn-401-join",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::Unauthorized {
+                    rejected_access_token: Zeroizing::new("token-X".to_string()),
+                },
+                now,
+            },
+            move || {
+                let ls = Arc::clone(&ls);
+                async move { Ok(ls.read().await.clone()) }
+            },
+            move |u| {
+                let ss = Arc::clone(&ss);
+                async move {
+                    *ss.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+    });
+
+    // Under current_thread scheduler, yielding after `b_started` deterministically polls Caller B
+    // into `await_flight(entry.rx)` before releasing Caller A.
+    b_started.notified().await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Release Caller A: A sees token-X is not expiring and returns token-X without refreshing.
+    release_a_load.notify_one();
+
+    let outcome_a = caller_a.await.expect("join A").expect("A ok");
+    assert_eq!(outcome_a.credential.access_token, "token-X");
+    assert!(!outcome_a.refreshed);
+
+    // Caller B MUST NOT receive rejected `token-X`; it re-contends once and gets the fresh token.
+    let outcome_b = caller_b.await.expect("join B").expect("B ok");
+    assert_eq!(outcome_b.credential.access_token, "at-rotated-1");
+    assert_eq!(
+        outcome_b.credential.refresh_token.as_deref(),
+        Some("rt-rotated-1")
+    );
+    assert!(outcome_b.refreshed);
+    assert_eq!(
+        server.state.refresh_calls.load(Ordering::SeqCst),
+        1,
+        "upstream /token MUST receive exactly 1 refresh request"
+    );
+
+    // Part 2: Bounded loop guard — if upstream keeps returning the exact same rejected token-X,
+    // `Unauthorized` must stop immediately and return `ErrorCode::AuthRequired` (never infinite loop).
+    let sticky_server = MockOAuthServer::start(MockOAuthState {
+        active_refresh_token: Mutex::new("rt-sticky-0".to_string()),
+        sticky_refresh_access_token: Some("token-X".to_string()),
+        ..Default::default()
+    })
+    .await;
+    let sticky_store = Arc::new(RwLock::new(RefreshableCredential {
+        credential_epoch: 1,
+        access_token: "token-X".to_string(),
+        refresh_token: Some("rt-sticky-0".to_string()),
+        expires_at: Some(now + ChronoDuration::hours(1)),
+        token_endpoint: format!("{}/token", sticky_server.base_url),
+        client_id: "dcr-client-001".to_string(),
+        client_secret: None,
+        token_endpoint_auth_method: None,
+        resource: None,
+        scopes: vec![],
+        token_type: "Bearer".to_string(),
+    }));
+    let ls = Arc::clone(&sticky_store);
+    let ss = Arc::clone(&sticky_store);
+    let sticky_err = refresher
+        .refresh_with_http(
+            &http,
+            &cfg,
+            RefreshContext {
+                connector_id: "conn-401-sticky",
+                expected_epoch: 1,
+                trigger: RefreshTrigger::Unauthorized {
+                    rejected_access_token: Zeroizing::new("token-X".to_string()),
+                },
+                now,
+            },
+            move || {
+                let ls = Arc::clone(&ls);
+                async move { Ok(ls.read().await.clone()) }
+            },
+            move |u| {
+                let ss = Arc::clone(&ss);
+                async move {
+                    *ss.write().await = u;
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("returning the same rejected token after refresh must fail closed");
+    assert_eq!(sticky_err.code(), ErrorCode::AuthRequired);
+    assert_eq!(
+        sticky_server.state.refresh_calls.load(Ordering::SeqCst),
+        1,
+        "must stop immediately once an upstream refresh returned the same rejected token"
+    );
+}
+
+#[tokio::test]
+async fn client_secret_basic_sends_rfc6749_basic_auth_header_without_form_secret() {
+    let server = MockOAuthServer::start(MockOAuthState::default()).await;
+    let cfg = loopback_test_config();
+    let http = build_oauth_http_client(&cfg).expect("http client");
+    let discovered = discover_oauth_metadata(&http, &cfg, &format!("{}/mcp", server.base_url))
+        .await
+        .expect("discover");
+
+    // Include special characters to verify RFC 6749 §2.3.1 application/x-www-form-urlencoded encoding
+    let client_id = "client+id/1";
+    let client_secret = "s3cr3t:val=1";
+    let expected_basic = format!(
+        "Basic {}",
+        BASE64_STANDARD.encode("client%2Bid%2F1:s3cr3t%3Aval%3D1".as_bytes())
+    );
+
+    let client = RegisteredOAuthClient {
+        client_id: client_id.to_string(),
+        client_secret: Some(client_secret.to_string()),
+        token_endpoint_auth_method: "client_secret_basic".to_string(),
+    };
+    let pkce = PkceChallenge::generate();
+    let redirect_uri = "http://127.0.0.1:45678/callback";
+    let code = "basic-auth-code-001".to_string();
+    server.state.issued_codes.lock().unwrap().insert(
+        code.clone(),
+        IssuedAuthCode {
+            code_challenge: pkce.challenge.clone(),
+            redirect_uri: redirect_uri.to_string(),
+            client_id: client_id.to_string(),
+            resource: discovered.resource.clone(),
+        },
+    );
+
+    // 1. Authorization code exchange uses Basic Auth header and omits client_secret/client_id from form
+    let grant = exchange_authorization_code(
+        &http,
+        &cfg,
+        &AuthorizationCodeExchangeParams {
+            metadata: &discovered.authorization_server,
+            client: &client,
+            expected_state: "state-basic",
+            callback: &OAuthCallbackResult {
+                state: "state-basic".to_string(),
+                code,
+                iss: Some(discovered.authorization_server.issuer.clone()),
+            },
+            redirect_uri,
+            pkce_verifier: pkce.verifier.as_str(),
+            resource: &discovered.resource,
+        },
+    )
+    .await
+    .expect("authorization_code exchange with client_secret_basic");
+    assert_eq!(grant.access_token, "at-initial-001");
+
+    // 2. Refresh token exchange uses Basic Auth header and omits client_secret/client_id from form
+    let refreshed = exchange_refresh_token(
+        &http,
+        &cfg,
+        &RefreshTokenExchangeParams {
+            connector_id: Some("conn-basic"),
+            token_endpoint: &discovered.authorization_server.token_endpoint,
+            client_id,
+            client_secret: Some(client_secret),
+            token_endpoint_auth_method: Some("client_secret_basic"),
+            refresh_token: grant.refresh_token.as_deref().expect("refresh token"),
+            resource: Some(&discovered.resource),
+        },
+    )
+    .await
+    .expect("refresh_token exchange with client_secret_basic");
+    assert_eq!(refreshed.access_token, "at-rotated-1");
+
+    // Verify both /token requests sent exact Basic header and zero form credentials
+    let token_headers = server.state.token_auth_headers.lock().unwrap().clone();
+    let token_forms = server.state.token_form_bodies.lock().unwrap().clone();
+    assert_eq!(token_headers.len(), 2);
+    for (hdr, form) in token_headers.iter().zip(token_forms.iter()) {
+        assert_eq!(hdr.as_deref(), Some(expected_basic.as_str()));
+        assert!(!form.contains_key("client_secret"));
+        assert!(!form.contains_key("client_id"));
+    }
+
+    // 3. RFC 7009 revocation uses Basic Auth header and omits client_secret/client_id from form
+    let (revoked, note) = revoke_remote_tokens_with_params(
+        &http,
+        &cfg,
+        &RevokeTokensParams {
+            revocation_endpoint: discovered
+                .authorization_server
+                .revocation_endpoint
+                .as_deref(),
+            client_id: Some(client_id),
+            client_secret: Some(client_secret),
+            token_endpoint_auth_method: Some("client_secret_basic"),
+            access_token: Some(&refreshed.access_token),
+            refresh_token: refreshed.refresh_token.as_deref(),
+        },
+    )
+    .await;
+    assert!(revoked);
+    assert!(note.is_none());
+
+    let revoke_headers = server.state.revoke_auth_headers.lock().unwrap().clone();
+    let revoke_forms = server.state.revoke_form_bodies.lock().unwrap().clone();
+    assert_eq!(revoke_headers.len(), 2);
+    for (hdr, form) in revoke_headers.iter().zip(revoke_forms.iter()) {
+        assert_eq!(hdr.as_deref(), Some(expected_basic.as_str()));
+        assert!(!form.contains_key("client_secret"));
+        assert!(!form.contains_key("client_id"));
+    }
 }
 
 #[tokio::test]
