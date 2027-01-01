@@ -147,6 +147,7 @@ pub struct CredentialMetadata {
 /// Plaintext secret payload serialized ONLY inside an AES-256-GCM [`SecretEnvelope`].
 ///
 /// Automatically zeroized on drop and redacted in `Debug`.
+#[allow(clippy::large_enum_variant)] // Ephemeral unsealed payload held briefly on stack, never stored in bulk collections.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SecretPayload {
@@ -181,6 +182,13 @@ pub enum SecretPayload {
         /// OAuth `client_id` obtained via DCR or static config (authenticated inside ciphertext).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
+        /// Token endpoint authentication method (`"client_secret_basic"`, `"client_secret_post"`, or `"none"`),
+        /// authenticated inside ciphertext so restarts preserve Basic auth for refresh and revocation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_endpoint_auth_method: Option<String>,
+        /// RFC 8707 canonical `resource` indicator bound during authorization and reused on refresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<String>,
     },
 }
 
@@ -196,6 +204,8 @@ impl std::fmt::Debug for SecretPayload {
                 revocation_endpoint,
                 issuer,
                 client_id,
+                token_endpoint_auth_method,
+                resource,
                 ..
             } => f
                 .debug_struct("SecretPayload::OAuthTokens")
@@ -207,6 +217,8 @@ impl std::fmt::Debug for SecretPayload {
                 .field("has_revocation_endpoint", &revocation_endpoint.is_some())
                 .field("has_issuer", &issuer.is_some())
                 .field("has_client_id", &client_id.is_some())
+                .field("token_endpoint_auth_method", token_endpoint_auth_method)
+                .field("has_resource", &resource.is_some())
                 .finish(),
         }
     }
@@ -227,12 +239,22 @@ pub struct StoredConnectorRecord {
     pub credential_meta: CredentialMetadata,
 }
 
+fn default_next_credential_epoch() -> u64 {
+    1
+}
+
 /// Versioned persistence snapshot of all connectors and encrypted envelopes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultSnapshot {
     /// Snapshot schema version (pinned to `1`).
     pub schema_version: u32,
+    /// Monotonically increasing vault-wide credential epoch allocator.
+    ///
+    /// Guarantees credential epochs are never reused within a vault—even if a connector is deleted
+    /// and recreated under the exact same `connector_id`.
+    #[serde(default = "default_next_credential_epoch")]
+    pub next_credential_epoch: u64,
     /// Map from `connector_id` -> [`StoredConnectorRecord`].
     #[serde(default)]
     pub connectors: BTreeMap<String, StoredConnectorRecord>,
@@ -242,6 +264,7 @@ impl Default for VaultSnapshot {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            next_credential_epoch: 1,
             connectors: BTreeMap::new(),
         }
     }

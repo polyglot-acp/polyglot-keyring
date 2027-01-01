@@ -54,7 +54,9 @@ pub enum PermissionPolicy {
 pub enum SecurityLevel {
     /// Windows CurrentUser DPAPI protection.
     WindowsDpapi,
-    /// macOS Keychain (`ThisDeviceOnly`) protection.
+    /// macOS Login Keychain local protection (file-based keychain for unsigned CLI/daemon;
+    /// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` enforced when codesigned App opts into
+    /// Data Protection Keychain per Apple TN3137).
     MacosKeychain,
     /// Android Keystore backed by StrongBox hardware security module.
     AndroidStrongbox,

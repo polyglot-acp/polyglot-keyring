@@ -12,7 +12,7 @@ use keyring_core::error::ErrorCode;
 use keyring_core::oauth::{
     build_authorization_url, build_oauth_http_client, discover_oauth_metadata,
     exchange_authorization_code, exchange_refresh_token, generate_oauth_state,
-    parse_www_authenticate_resource_metadata, register_dynamic_client, revoke_remote_tokens,
+    parse_www_authenticate_resource_metadata, register_dynamic_client,
     revoke_remote_tokens_with_params, validate_oauth_endpoint_url, AuthorizationCodeExchangeParams,
     AuthorizationRequestParams, AuthorizationServerMetadata, LoopbackCallbackHandle,
     OAuthCallbackResult, OAuthTokenGrant, PkceChallenge, ProtectedResourceMetadata, RefreshContext,
@@ -1030,17 +1030,20 @@ async fn end_to_end_discovery_dcr_pkce_loopback_callback_token_and_revocation() 
     assert_eq!(grant.token_type, "Bearer");
 
     // 8. RFC 7009 true revocation (refresh_token first, then access_token)
-    let (remote_revoked, remote_note) = revoke_remote_tokens(
+    let (remote_revoked, remote_note) = revoke_remote_tokens_with_params(
         &http,
         &cfg,
-        discovered
-            .authorization_server
-            .revocation_endpoint
-            .as_deref(),
-        Some(&client.client_id),
-        client.client_secret.as_deref(),
-        Some(&grant.access_token),
-        grant.refresh_token.as_deref(),
+        &RevokeTokensParams {
+            revocation_endpoint: discovered
+                .authorization_server
+                .revocation_endpoint
+                .as_deref(),
+            client_id: Some(&client.client_id),
+            client_secret: client.client_secret.as_deref(),
+            token_endpoint_auth_method: Some(&client.token_endpoint_auth_method),
+            access_token: Some(&grant.access_token),
+            refresh_token: grant.refresh_token.as_deref(),
+        },
     )
     .await;
     assert!(remote_revoked);
@@ -2330,14 +2333,17 @@ async fn revocation_reports_false_honestly_when_endpoint_missing_or_unreachable(
     let http = build_oauth_http_client(&cfg).expect("http client");
 
     // 1. Missing revocation_endpoint
-    let (revoked_none, note_none) = revoke_remote_tokens(
+    let (revoked_none, note_none) = revoke_remote_tokens_with_params(
         &http,
         &cfg,
-        None,
-        Some("client-1"),
-        None,
-        Some("secret-access-sentinel"),
-        Some("secret-refresh-sentinel"),
+        &RevokeTokensParams {
+            revocation_endpoint: None,
+            client_id: Some("client-1"),
+            client_secret: None,
+            token_endpoint_auth_method: None,
+            access_token: Some("secret-access-sentinel"),
+            refresh_token: Some("secret-refresh-sentinel"),
+        },
     )
     .await;
     assert!(!revoked_none);
@@ -2353,14 +2359,17 @@ async fn revocation_reports_false_honestly_when_endpoint_missing_or_unreachable(
     drop(temp_listener);
 
     let dead_endpoint = format!("http://127.0.0.1:{dead_port}/revoke");
-    let (revoked_dead, note_dead) = revoke_remote_tokens(
+    let (revoked_dead, note_dead) = revoke_remote_tokens_with_params(
         &http,
         &cfg,
-        Some(&dead_endpoint),
-        Some("client-1"),
-        Some("secret-client-sentinel"),
-        Some("secret-access-sentinel"),
-        Some("secret-refresh-sentinel"),
+        &RevokeTokensParams {
+            revocation_endpoint: Some(&dead_endpoint),
+            client_id: Some("client-1"),
+            client_secret: Some("secret-client-sentinel"),
+            token_endpoint_auth_method: None,
+            access_token: Some("secret-access-sentinel"),
+            refresh_token: Some("secret-refresh-sentinel"),
+        },
     )
     .await;
     assert!(!revoked_dead);

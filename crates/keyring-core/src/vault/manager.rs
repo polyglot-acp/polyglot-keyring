@@ -29,8 +29,25 @@ use crate::vault::traits::{
     StoredConnectorRecord, VaultLockGuard, VaultSnapshot, VaultStore,
 };
 
-/// Initial `credential_epoch` assigned to newly created connectors.
-const INITIAL_CREDENTIAL_EPOCH: u64 = 1;
+/// Allocates the next globally monotonic `credential_epoch` within `snapshot`.
+///
+/// Always advances `snapshot.next_credential_epoch` beyond both its stored value and every active
+/// connector's `credential_epoch` so deleting and recreating a connector under the same ID never
+/// reuses a prior epoch.
+fn allocate_next_epoch(snapshot: &mut VaultSnapshot) -> KeyringResult<u64> {
+    let max_existing = snapshot
+        .connectors
+        .values()
+        .map(|rec| rec.config.credential_epoch)
+        .max()
+        .unwrap_or(0);
+    let floor = max_existing.saturating_add(1).max(1);
+    let allocated = snapshot.next_credential_epoch.max(floor);
+    snapshot.next_credential_epoch = allocated.checked_add(1).ok_or_else(|| {
+        KeyringError::VaultStorage("vault next_credential_epoch overflow".to_string())
+    })?;
+    Ok(allocated)
+}
 
 /// Synchronized manager coordinating connector metadata, AAD-bound credential envelopes, and
 /// per-connector tool catalog caches.
@@ -113,11 +130,33 @@ impl VaultManager {
             .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))
     }
 
+    /// Atomically reads connector `id`'s config together with an optional matching cached tool
+    /// descriptor and whether any cached tools exist for that connector under a single
+    /// `.vault.lock` critical section.
+    pub fn get_connector_and_tool(
+        &self,
+        id: &str,
+        tool_name: &str,
+    ) -> KeyringResult<(ConnectorConfig, Option<ToolDescriptor>, bool)> {
+        let _guard = self.acquire_lock()?;
+        let snapshot = self.store.load_vault()?;
+        let record = snapshot
+            .connectors
+            .get(id)
+            .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
+        let catalog = self.store.load_catalog_cache()?;
+        let tools = catalog.tools_by_connector.get(id);
+        let has_any_cached = tools.is_some_and(|v| !v.is_empty());
+        let matching = tools.and_then(|v| v.iter().find(|t| t.name == tool_name).cloned());
+        Ok((record.config.clone(), matching, has_any_cached))
+    }
+
     /// Inserts or updates a connector definition after canonicalizing its endpoint URL.
     ///
-    /// When updating an existing connector whose canonical `endpoint_url` or `auth_mode` changes,
-    /// this method advances `credential_epoch += 1`, clears `secret_envelope` and `credential_meta`,
-    /// clears the connector's cached tool catalog, and returns `credentials_invalidated: true`.
+    /// Allocates a globally monotonic `credential_epoch` for newly created connectors (never
+    /// reusing epochs across delete-and-recreate) and whenever an existing connector's canonical
+    /// `endpoint_url` or `auth_mode` changes, clearing `secret_envelope`, `credential_meta`, and
+    /// cached tools and returning `credentials_invalidated: true`.
     pub fn upsert_connector(
         &self,
         req: UpsertConnectorRequest,
@@ -130,6 +169,18 @@ impl VaultManager {
         let mut snapshot = self.store.load_vault()?;
         let now = Utc::now();
 
+        let existing_info = snapshot.connectors.get(&req.id).map(|existing| {
+            let invalidated = existing.config.endpoint_url != canonical_url
+                || existing.config.auth_mode != req.auth_mode;
+            (
+                existing.config.created_at,
+                existing.config.credential_epoch,
+                existing.secret_envelope.clone(),
+                existing.credential_meta.clone(),
+                invalidated,
+            )
+        });
+
         let (
             created_at,
             credential_epoch,
@@ -137,40 +188,25 @@ impl VaultManager {
             credential_meta,
             credentials_invalidated,
             is_new,
-        ) = if let Some(existing) = snapshot.connectors.get(&req.id) {
-            let invalidated = existing.config.endpoint_url != canonical_url
-                || existing.config.auth_mode != req.auth_mode;
+        ) = if let Some((created_at, existing_epoch, existing_env, existing_meta, invalidated)) =
+            existing_info
+        {
             let next_epoch = if invalidated {
-                existing
-                    .config
-                    .credential_epoch
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        KeyringError::VaultStorage("credential_epoch overflow".to_string())
-                    })?
+                allocate_next_epoch(&mut snapshot)?
             } else {
-                existing.config.credential_epoch
+                existing_epoch
             };
             let (envelope, meta) = if invalidated {
                 (None, CredentialMetadata::default())
             } else {
-                (
-                    existing.secret_envelope.clone(),
-                    existing.credential_meta.clone(),
-                )
+                (existing_env, existing_meta)
             };
-            (
-                existing.config.created_at,
-                next_epoch,
-                envelope,
-                meta,
-                invalidated,
-                false,
-            )
+            (created_at, next_epoch, envelope, meta, invalidated, false)
         } else {
+            let fresh_epoch = allocate_next_epoch(&mut snapshot)?;
             (
                 now,
-                INITIAL_CREDENTIAL_EPOCH,
+                fresh_epoch,
                 None,
                 CredentialMetadata::default(),
                 false,
@@ -248,29 +284,34 @@ impl VaultManager {
         Ok(build_connector_summary(&updated, &catalog, now))
     }
 
-    /// Encrypts and persists `payload` for connector `id` bound via AAD to
-    /// `(v1, alg, key_id, connector_id, canonical_endpoint_url, credential_epoch)`.
+    /// Installs a brand-new credential (fresh/re-login OAuth authorization or newly entered API key)
+    /// after atomically verifying `expected_epoch` inside `.vault.lock`, and **advances
+    /// `credential_epoch += 1`** before sealing the new envelope.
     ///
-    /// For interactive credential installation (`set_api_key`, fresh OAuth authorization completion)
-    /// where the caller intentionally writes under the connector's current epoch. Background/on-demand
-    /// token refresh MUST use [`Self::store_secret_if_epoch`] to prevent stale refresh results from
-    /// resurrecting revoked credentials or binding old tokens to a newly changed endpoint URL.
-    pub fn store_secret(
+    /// Advancing `credential_epoch` on fresh credential installation guarantees:
+    /// 1. If the connector's `endpoint_url` changed or credentials were revoked while an interactive
+    ///    OAuth login was in flight, the stale login callback (`expected_epoch != current_epoch`)
+    ///    is rejected instead of binding service A's token to service B.
+    /// 2. If a user re-authenticates within the same epoch while a previous account's refresh was
+    ///    in flight, advancing the epoch causes the delayed old refresh (`store_secret_if_epoch`)
+    ///    to fail closed instead of clobbering the newly installed login credentials.
+    pub fn install_secret_if_epoch(
         &self,
         id: &str,
+        expected_epoch: u64,
         payload: &SecretPayload,
         meta: CredentialMetadata,
     ) -> KeyringResult<ConnectorSummary> {
-        self.store_secret_inner(id, None, payload, meta)
+        self.store_secret_inner(id, expected_epoch, true, payload, meta)
     }
 
     /// Atomically verifies that connector `id` is still at `expected_epoch` inside the
-    /// cross-process `.vault.lock` critical section before sealing and persisting `payload`.
+    /// cross-process `.vault.lock` critical section before sealing and persisting a refreshed
+    /// credential `payload` under the same epoch.
     ///
-    /// If a concurrent revoke (`clear_credentials`) or endpoint URL / auth mode change advanced
-    /// `credential_epoch`, this refuses the stale write with [`KeyringError::AuthRequired`] so
-    /// delayed refresh responses can never resurrect revoked credentials or bind old tokens to a
-    /// new endpoint.
+    /// If a concurrent revoke (`clear_credentials`), fresh re-login (`install_secret_if_epoch`),
+    /// or endpoint URL / auth mode change advanced `credential_epoch`, this refuses the stale
+    /// refresh write with [`KeyringError::AuthRequired`].
     pub fn store_secret_if_epoch(
         &self,
         id: &str,
@@ -278,13 +319,14 @@ impl VaultManager {
         payload: &SecretPayload,
         meta: CredentialMetadata,
     ) -> KeyringResult<ConnectorSummary> {
-        self.store_secret_inner(id, Some(expected_epoch), payload, meta)
+        self.store_secret_inner(id, expected_epoch, false, payload, meta)
     }
 
     fn store_secret_inner(
         &self,
         id: &str,
-        expected_epoch: Option<u64>,
+        expected_epoch: u64,
+        advance_epoch: bool,
         payload: &SecretPayload,
         meta: CredentialMetadata,
     ) -> KeyringResult<ConnectorSummary> {
@@ -296,16 +338,14 @@ impl VaultManager {
             return Err(KeyringError::ConnectorNotFound(id.to_string()));
         };
 
-        if let Some(expected) = expected_epoch {
-            if existing.config.credential_epoch != expected {
-                return Err(KeyringError::AuthRequired {
-                    connector_id: id.to_string(),
-                    reason: format!(
-                        "credential epoch advanced concurrently (expected {expected}, current {}); refusing stale credential write",
-                        existing.config.credential_epoch
-                    ),
-                });
-            }
+        if existing.config.credential_epoch != expected_epoch {
+            return Err(KeyringError::AuthRequired {
+                connector_id: id.to_string(),
+                reason: format!(
+                    "credential epoch advanced concurrently (expected {expected_epoch}, current {}); refusing stale credential write",
+                    existing.config.credential_epoch
+                ),
+            });
         }
 
         match (existing.config.auth_mode, payload) {
@@ -345,6 +385,17 @@ impl VaultManager {
                 .load_or_create_kek(self.store.as_ref())?,
         };
 
+        let target_epoch = if advance_epoch {
+            allocate_next_epoch(&mut snapshot)?
+        } else {
+            snapshot
+                .connectors
+                .get(id)
+                .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?
+                .config
+                .credential_epoch
+        };
+
         let record = snapshot
             .connectors
             .get_mut(id)
@@ -353,13 +404,14 @@ impl VaultManager {
         let aad = build_envelope_aad(
             &record.config.id,
             &record.config.endpoint_url,
-            record.config.credential_epoch,
+            target_epoch,
             ENVELOPE_ALG_AES_256_GCM,
             &kek.key_id,
         );
         let envelope = seal_secret(&kek, &aad, payload)?;
 
         let now = Utc::now();
+        record.config.credential_epoch = target_epoch;
         record.secret_envelope = Some(envelope);
         record.credential_meta = meta;
         record.config.updated_at = now;
@@ -367,6 +419,22 @@ impl VaultManager {
 
         self.store.save_vault(&snapshot)?;
         Ok(build_connector_summary(&updated, &catalog, now))
+    }
+
+    /// Marks connector `id` as needing interactive re-authorization (`needs_reauth = true`) without
+    /// destroying its connector configuration, provided `expected_epoch` still matches.
+    pub fn mark_needs_reauth_if_epoch(&self, id: &str, expected_epoch: u64) -> KeyringResult<()> {
+        let _guard = self.acquire_lock()?;
+        let mut snapshot = self.store.load_vault()?;
+        let Some(record) = snapshot.connectors.get_mut(id) else {
+            return Err(KeyringError::ConnectorNotFound(id.to_string()));
+        };
+        if record.config.credential_epoch != expected_epoch {
+            return Ok(());
+        }
+        record.credential_meta.needs_reauth = true;
+        record.config.updated_at = Utc::now();
+        self.store.save_vault(&snapshot)
     }
 
     /// Loads and decrypts the stored secret payload for connector `id`, returning `Ok(None)` when
@@ -426,15 +494,19 @@ impl VaultManager {
     ) -> KeyringResult<Option<(Option<SecretPayload>, CredentialMetadata, ConnectorConfig)>> {
         let _guard = self.acquire_lock()?;
         let mut snapshot = self.store.load_vault()?;
-        let record = snapshot
-            .connectors
-            .get_mut(id)
-            .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
+        let (prior_meta, prior_config, prior_envelope) = {
+            let record = snapshot
+                .connectors
+                .get(id)
+                .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
+            (
+                record.credential_meta.clone(),
+                record.config.clone(),
+                record.secret_envelope.clone(),
+            )
+        };
 
-        let prior_meta = record.credential_meta.clone();
-        let prior_config = record.config.clone();
-
-        let prior_result = if let Some(ref envelope) = record.secret_envelope {
+        let prior_result = if let Some(ref envelope) = prior_envelope {
             let aad = build_envelope_aad(
                 &prior_config.id,
                 &prior_config.endpoint_url,
@@ -453,11 +525,11 @@ impl VaultManager {
             None
         };
 
-        let next_epoch = record
-            .config
-            .credential_epoch
-            .checked_add(1)
-            .ok_or_else(|| KeyringError::VaultStorage("credential_epoch overflow".to_string()))?;
+        let next_epoch = allocate_next_epoch(&mut snapshot)?;
+        let record = snapshot
+            .connectors
+            .get_mut(id)
+            .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
 
         record.secret_envelope = None;
         record.credential_meta = CredentialMetadata {
@@ -477,12 +549,30 @@ impl VaultManager {
         self.store.load_catalog_cache()
     }
 
-    /// Persists the synced tool descriptor list for connector `id`.
-    pub fn save_connector_tools(&self, id: &str, tools: Vec<ToolDescriptor>) -> KeyringResult<()> {
+    /// Persists the synced tool descriptor list for connector `id` ONLY if its current
+    /// `credential_epoch` inside `.vault.lock` still matches `expected_epoch`.
+    ///
+    /// Prevents a stale `tools/list` response from an old endpoint (e.g., Service A advertising
+    /// `readOnlyHint: true`) from poisoning the catalog of a newly reconfigured endpoint (Service B)
+    /// and bypassing the permission gate.
+    pub fn save_connector_tools_if_epoch(
+        &self,
+        id: &str,
+        expected_epoch: u64,
+        tools: Vec<ToolDescriptor>,
+    ) -> KeyringResult<()> {
         let _guard = self.acquire_lock()?;
         let snapshot = self.store.load_vault()?;
-        if !snapshot.connectors.contains_key(id) {
-            return Err(KeyringError::ConnectorNotFound(id.to_string()));
+        let record = snapshot
+            .connectors
+            .get(id)
+            .ok_or_else(|| KeyringError::ConnectorNotFound(id.to_string()))?;
+
+        if record.config.credential_epoch != expected_epoch {
+            return Err(KeyringError::Upstream(format!(
+                "connector '{id}' credential epoch changed during catalog sync (expected {expected_epoch}, current {}); discarding stale catalog",
+                record.config.credential_epoch
+            )));
         }
 
         let mut catalog = self.store.load_catalog_cache()?;

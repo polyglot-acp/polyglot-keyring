@@ -87,6 +87,16 @@ impl RootKeyProvider for FixedTestKeyProvider {
     }
 }
 
+fn store_at_current_epoch(
+    manager: &VaultManager,
+    id: &str,
+    payload: &SecretPayload,
+    meta: CredentialMetadata,
+) -> KeyringResult<keyring_core::protocol::ConnectorSummary> {
+    let epoch = manager.get_connector(id)?.config.credential_epoch;
+    manager.store_secret_if_epoch(id, epoch, payload, meta)
+}
+
 fn sample_upsert_req(id: &str, endpoint_url: &str, auth_mode: AuthMode) -> UpsertConnectorRequest {
     UpsertConnectorRequest {
         id: id.to_string(),
@@ -251,6 +261,8 @@ fn envelope_seal_unseal_roundtrip_and_single_bit_tamper_detection() {
         revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
         issuer: Some("https://auth.example.com".to_string()),
         client_id: Some("client-001".to_string()),
+        token_endpoint_auth_method: None,
+        resource: None,
     };
 
     let env1 = seal_secret(&kek, &aad, &payload).expect("seal 1");
@@ -343,15 +355,15 @@ fn aad_endpoint_pinning_rejects_transplanted_envelope_and_modified_metadata() {
         ))
         .expect("upsert b");
 
-    manager
-        .store_secret(
-            "conn-a",
-            &SecretPayload::ApiKey {
-                api_key: "test-token-placeholder-a".to_string(),
-            },
-            CredentialMetadata::default(),
-        )
-        .expect("store secret a");
+    store_at_current_epoch(
+        &manager,
+        "conn-a",
+        &SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-a".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect("store secret a");
 
     // 1. Transplant conn-a's SecretEnvelope onto conn-b in underlying storage.
     let mut snapshot = store.load_vault().expect("load vault");
@@ -418,17 +430,21 @@ fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
     assert!(!created.credentials_invalidated);
     assert_eq!(created.connector.config.credential_epoch, 1);
 
+    store_at_current_epoch(
+        &manager,
+        "docs",
+        &SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-docs".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect("store secret");
     manager
-        .store_secret(
+        .save_connector_tools_if_epoch(
             "docs",
-            &SecretPayload::ApiKey {
-                api_key: "test-token-placeholder-docs".to_string(),
-            },
-            CredentialMetadata::default(),
+            created.connector.config.credential_epoch,
+            vec![sample_tool("docs", "search_docs")],
         )
-        .expect("store secret");
-    manager
-        .save_connector_tools("docs", vec![sample_tool("docs", "search_docs")])
         .expect("save tools");
 
     // Equivalent URL with different casing / default port / fragment must NOT invalidate credentials.
@@ -467,36 +483,42 @@ fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
         .contains_key("docs"));
 
     // Storing mismatched payload variant for auth_mode MUST fail with InvalidRequest.
-    let mismatch_err = manager
-        .store_secret(
-            "docs",
-            &SecretPayload::OAuthTokens {
-                access_token: "test-token-placeholder-mismatch".to_string(),
-                refresh_token: None,
-                client_secret: None,
-                token_type: Some("Bearer".to_string()),
-                token_endpoint: Some("https://auth.example.com/token".to_string()),
-                revocation_endpoint: None,
-                issuer: None,
-                client_id: None,
-            },
-            CredentialMetadata::default(),
-        )
-        .expect_err("oauth payload on api_key connector must be rejected");
+    let mismatch_err = store_at_current_epoch(
+        &manager,
+        "docs",
+        &SecretPayload::OAuthTokens {
+            access_token: "test-token-placeholder-mismatch".to_string(),
+            refresh_token: None,
+            client_secret: None,
+            token_type: Some("Bearer".to_string()),
+            token_endpoint: Some("https://auth.example.com/token".to_string()),
+            revocation_endpoint: None,
+            issuer: None,
+            client_id: None,
+            token_endpoint_auth_method: None,
+            resource: None,
+        },
+        CredentialMetadata::default(),
+    )
+    .expect_err("oauth payload on api_key connector must be rejected");
     assert_eq!(mismatch_err.code(), ErrorCode::InvalidRequest);
 
     // Store matching API key + catalog, then switch auth_mode at the SAME URL -> must invalidate.
+    store_at_current_epoch(
+        &manager,
+        "docs",
+        &SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-v2".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect("store v2 api key");
     manager
-        .store_secret(
+        .save_connector_tools_if_epoch(
             "docs",
-            &SecretPayload::ApiKey {
-                api_key: "test-token-placeholder-v2".to_string(),
-            },
-            CredentialMetadata::default(),
+            changed.connector.config.credential_epoch,
+            vec![sample_tool("docs", "search_docs_v2")],
         )
-        .expect("store v2 api key");
-    manager
-        .save_connector_tools("docs", vec![sample_tool("docs", "search_docs_v2")])
         .expect("save v2 tools");
 
     let switched = manager
@@ -515,16 +537,16 @@ fn url_change_advances_epoch_and_invalidates_credentials_and_catalog() {
         .expect("load after mode switch")
         .is_none());
     assert_eq!(
-        manager
-            .store_secret(
-                "docs",
-                &SecretPayload::ApiKey {
-                    api_key: "test-token-placeholder-mismatch-2".to_string(),
-                },
-                CredentialMetadata::default(),
-            )
-            .expect_err("api_key payload on oauth21 connector must be rejected")
-            .code(),
+        store_at_current_epoch(
+            &manager,
+            "docs",
+            &SecretPayload::ApiKey {
+                api_key: "test-token-placeholder-mismatch-2".to_string(),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("api_key payload on oauth21 connector must be rejected")
+        .code(),
         ErrorCode::InvalidRequest
     );
 }
@@ -550,15 +572,15 @@ fn fail_closed_root_trust_refuses_plaintext_fallback() {
         .expect_err("vault_status must fail closed when RootKeyProvider is unavailable");
     assert_eq!(status_err.code(), ErrorCode::VaultUnavailable);
 
-    let store_err = manager
-        .store_secret(
-            "locked-conn",
-            &SecretPayload::ApiKey {
-                api_key: "test-token-placeholder-must-not-persist".to_string(),
-            },
-            CredentialMetadata::default(),
-        )
-        .expect_err("store_secret must fail closed");
+    let store_err = store_at_current_epoch(
+        &manager,
+        "locked-conn",
+        &SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-must-not-persist".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect_err("store_secret must fail closed");
     assert_eq!(store_err.code(), ErrorCode::VaultUnavailable);
     assert!(manager
         .get_connector("locked-conn")
@@ -568,15 +590,15 @@ fn fail_closed_root_trust_refuses_plaintext_fallback() {
 
     // Unlock, store a secret, then lock again -> load_secret must fail closed.
     provider.set_unavailable(false);
-    manager
-        .store_secret(
-            "locked-conn",
-            &SecretPayload::ApiKey {
-                api_key: "test-token-placeholder-sealed".to_string(),
-            },
-            CredentialMetadata::default(),
-        )
-        .expect("store while unlocked");
+    store_at_current_epoch(
+        &manager,
+        "locked-conn",
+        &SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-sealed".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect("store while unlocked");
 
     provider.set_unavailable(true);
     let load_err = manager
@@ -639,29 +661,40 @@ fn atomic_file_store_persists_zero_plaintext_and_cleans_up_on_revoke_and_delete(
             AuthMode::OAuth21,
         ))
         .expect("upsert tracker");
+    store_at_current_epoch(
+        &manager,
+        "tracker",
+        &SecretPayload::OAuthTokens {
+            access_token: access_sentinel.to_string(),
+            refresh_token: Some(refresh_sentinel.to_string()),
+            client_secret: Some(client_secret_sentinel.to_string()),
+            token_type: Some("Bearer".to_string()),
+            token_endpoint: Some("https://auth.example.com/token".to_string()),
+            revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
+            issuer: Some("https://auth.example.com".to_string()),
+            client_id: Some("client-123".to_string()),
+            token_endpoint_auth_method: None,
+            resource: None,
+        },
+        CredentialMetadata {
+            expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            has_refresh_token: true,
+            scopes: vec!["read".to_string()],
+            needs_reauth: false,
+        },
+    )
+    .expect("store oauth secret");
+    let tracker_epoch = manager
+        .get_connector("tracker")
+        .expect("get tracker")
+        .config
+        .credential_epoch;
     manager
-        .store_secret(
+        .save_connector_tools_if_epoch(
             "tracker",
-            &SecretPayload::OAuthTokens {
-                access_token: access_sentinel.to_string(),
-                refresh_token: Some(refresh_sentinel.to_string()),
-                client_secret: Some(client_secret_sentinel.to_string()),
-                token_type: Some("Bearer".to_string()),
-                token_endpoint: Some("https://auth.example.com/token".to_string()),
-                revocation_endpoint: Some("https://auth.example.com/revoke".to_string()),
-                issuer: Some("https://auth.example.com".to_string()),
-                client_id: Some("client-123".to_string()),
-            },
-            CredentialMetadata {
-                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
-                has_refresh_token: true,
-                scopes: vec!["read".to_string()],
-                needs_reauth: false,
-            },
+            tracker_epoch,
+            vec![sample_tool("tracker", "list_items")],
         )
-        .expect("store oauth secret");
-    manager
-        .save_connector_tools("tracker", vec![sample_tool("tracker", "list_items")])
         .expect("save catalog tools");
 
     // Repeated atomic overwrite (verifies Windows rename-overwrite semantics and no stray .tmp files).
@@ -799,17 +832,26 @@ fn crash_fault_injection_preserves_prior_committed_state() {
             AuthMode::ApiKey,
         ))
         .expect("initial upsert");
+    store_at_current_epoch(
+        &manager,
+        "resilient",
+        &SecretPayload::ApiKey {
+            api_key: "test-token-placeholder-stable".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect("initial secret");
+    let resilient_epoch = manager
+        .get_connector("resilient")
+        .expect("get resilient")
+        .config
+        .credential_epoch;
     manager
-        .store_secret(
+        .save_connector_tools_if_epoch(
             "resilient",
-            &SecretPayload::ApiKey {
-                api_key: "test-token-placeholder-stable".to_string(),
-            },
-            CredentialMetadata::default(),
+            resilient_epoch,
+            vec![sample_tool("resilient", "get_status")],
         )
-        .expect("initial secret");
-    manager
-        .save_connector_tools("resilient", vec![sample_tool("resilient", "get_status")])
         .expect("initial tools");
 
     let baseline_snapshot = store.load_vault().expect("baseline snapshot");
@@ -917,7 +959,7 @@ fn crash_fault_injection_preserves_prior_committed_state() {
     // 4. Inject catalog write failure -> prior catalog stays intact.
     store.fail_next_catalog_write();
     let cat_err = manager
-        .save_connector_tools("resilient", vec![])
+        .save_connector_tools_if_epoch("resilient", resilient_epoch, vec![])
         .expect_err("injected catalog failure");
     assert_eq!(cat_err.code(), ErrorCode::VaultStorageError);
     assert_eq!(
@@ -969,26 +1011,28 @@ fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
             AuthMode::OAuth21,
         ))
         .expect("upsert refreshable");
-    let summary_refresh = manager
-        .store_secret(
-            "oauth-refreshable",
-            &SecretPayload::OAuthTokens {
-                access_token: "test-token-placeholder-expired".to_string(),
-                refresh_token: Some("test-refresh-placeholder".to_string()),
-                client_secret: None,
-                token_type: Some("Bearer".to_string()),
-                token_endpoint: Some("https://auth.example.com/token".to_string()),
-                revocation_endpoint: None,
-                issuer: None,
-                client_id: None,
-            },
-            CredentialMetadata {
-                expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
-                has_refresh_token: true,
-                ..CredentialMetadata::default()
-            },
-        )
-        .expect("store refreshable");
+    let summary_refresh = store_at_current_epoch(
+        &manager,
+        "oauth-refreshable",
+        &SecretPayload::OAuthTokens {
+            access_token: "test-token-placeholder-expired".to_string(),
+            refresh_token: Some("test-refresh-placeholder".to_string()),
+            client_secret: None,
+            token_type: Some("Bearer".to_string()),
+            token_endpoint: Some("https://auth.example.com/token".to_string()),
+            revocation_endpoint: None,
+            issuer: None,
+            client_id: None,
+            token_endpoint_auth_method: None,
+            resource: None,
+        },
+        CredentialMetadata {
+            expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
+            has_refresh_token: true,
+            ..CredentialMetadata::default()
+        },
+    )
+    .expect("store refreshable");
     assert_eq!(summary_refresh.auth_status, AuthStatus::Refreshable);
 
     manager
@@ -998,26 +1042,28 @@ fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
             AuthMode::OAuth21,
         ))
         .expect("upsert expired");
-    let summary_expired = manager
-        .store_secret(
-            "oauth-expired-no-refresh",
-            &SecretPayload::OAuthTokens {
-                access_token: "test-token-placeholder-expired".to_string(),
-                refresh_token: None,
-                client_secret: None,
-                token_type: Some("Bearer".to_string()),
-                token_endpoint: Some("https://auth.example.com/token".to_string()),
-                revocation_endpoint: None,
-                issuer: None,
-                client_id: None,
-            },
-            CredentialMetadata {
-                expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
-                has_refresh_token: false,
-                ..CredentialMetadata::default()
-            },
-        )
-        .expect("store expired");
+    let summary_expired = store_at_current_epoch(
+        &manager,
+        "oauth-expired-no-refresh",
+        &SecretPayload::OAuthTokens {
+            access_token: "test-token-placeholder-expired".to_string(),
+            refresh_token: None,
+            client_secret: None,
+            token_type: Some("Bearer".to_string()),
+            token_endpoint: Some("https://auth.example.com/token".to_string()),
+            revocation_endpoint: None,
+            issuer: None,
+            client_id: None,
+            token_endpoint_auth_method: None,
+            resource: None,
+        },
+        CredentialMetadata {
+            expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
+            has_refresh_token: false,
+            ..CredentialMetadata::default()
+        },
+    )
+    .expect("store expired");
     assert_eq!(summary_expired.auth_status, AuthStatus::NeedsReauth);
 
     // Deterministic barrier-synchronized concurrent writers (zero sleep).
@@ -1035,7 +1081,8 @@ fn auth_status_derivation_and_concurrent_writes_are_deterministic() {
             b.wait();
             mgr.upsert_connector(sample_upsert_req(&id, &url, AuthMode::ApiKey))
                 .expect("concurrent upsert");
-            mgr.store_secret(
+            store_at_current_epoch(
+                &mgr,
                 &id,
                 &SecretPayload::ApiKey {
                     api_key: token.clone(),
@@ -1084,27 +1131,29 @@ fn oauth_routing_endpoints_are_encrypted_and_tampering_fails() {
     let issuer_url = "https://auth.example.com";
     let client_id = "dcr-client-999";
 
-    manager
-        .store_secret(
-            "oauth-p0",
-            &SecretPayload::OAuthTokens {
-                access_token: "test-access-token-p0".to_string(),
-                refresh_token: Some("test-refresh-token-p0".to_string()),
-                client_secret: None,
-                token_type: Some("Bearer".to_string()),
-                token_endpoint: Some(token_ep.to_string()),
-                revocation_endpoint: Some(revoke_ep.to_string()),
-                issuer: Some(issuer_url.to_string()),
-                client_id: Some(client_id.to_string()),
-            },
-            CredentialMetadata {
-                expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
-                has_refresh_token: true,
-                scopes: vec!["read".to_string()],
-                needs_reauth: false,
-            },
-        )
-        .expect("store secret");
+    store_at_current_epoch(
+        &manager,
+        "oauth-p0",
+        &SecretPayload::OAuthTokens {
+            access_token: "test-access-token-p0".to_string(),
+            refresh_token: Some("test-refresh-token-p0".to_string()),
+            client_secret: None,
+            token_type: Some("Bearer".to_string()),
+            token_endpoint: Some(token_ep.to_string()),
+            revocation_endpoint: Some(revoke_ep.to_string()),
+            issuer: Some(issuer_url.to_string()),
+            client_id: Some(client_id.to_string()),
+            token_endpoint_auth_method: None,
+            resource: None,
+        },
+        CredentialMetadata {
+            expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
+            has_refresh_token: true,
+            scopes: vec!["read".to_string()],
+            needs_reauth: false,
+        },
+    )
+    .expect("store secret");
 
     // 1. None of the OAuth routing endpoints or client_id appear in plaintext vault.json.
     let raw = std::fs::read_to_string(store.vault_path()).expect("read vault.json");
@@ -1221,15 +1270,15 @@ fn aad_authenticates_alg_and_key_id_and_missing_kek_never_mints_silently() {
             AuthMode::ApiKey,
         ))
         .expect("upsert");
-    manager
-        .store_secret(
-            "conn-missing-kek",
-            &SecretPayload::ApiKey {
-                api_key: "test-secret-missing-kek".to_string(),
-            },
-            CredentialMetadata::default(),
-        )
-        .expect("store");
+    store_at_current_epoch(
+        &manager,
+        "conn-missing-kek",
+        &SecretPayload::ApiKey {
+            api_key: "test-secret-missing-kek".to_string(),
+        },
+        CredentialMetadata::default(),
+    )
+    .expect("store");
 
     // Simulate OS KEK loss.
     provider.wipe_key();
@@ -1273,7 +1322,8 @@ fn atomic_file_store_serializes_multiple_independent_store_instances() {
             b.wait();
             mgr.upsert_connector(sample_upsert_req(&id, &url, AuthMode::ApiKey))
                 .expect("upsert under cross-process lock");
-            mgr.store_secret(
+            store_at_current_epoch(
+                &mgr,
                 &id,
                 &SecretPayload::ApiKey { api_key: token },
                 CredentialMetadata::default(),
@@ -1330,6 +1380,8 @@ fn store_secret_if_epoch_rejects_stale_refresh_after_revoke_or_endpoint_change()
                 revocation_endpoint: None,
                 issuer: Some("https://auth.example.com".to_string()),
                 client_id: Some("client-cas".to_string()),
+                token_endpoint_auth_method: None,
+                resource: None,
             },
             CredentialMetadata {
                 expires_at: Some(Utc::now() + ChronoDuration::hours(1)),
@@ -1359,6 +1411,8 @@ fn store_secret_if_epoch_rejects_stale_refresh_after_revoke_or_endpoint_change()
                 revocation_endpoint: None,
                 issuer: Some("https://auth.example.com".to_string()),
                 client_id: Some("client-cas".to_string()),
+                token_endpoint_auth_method: None,
+                resource: None,
             },
             CredentialMetadata::default(),
         )
@@ -1394,6 +1448,8 @@ fn store_secret_if_epoch_rejects_stale_refresh_after_revoke_or_endpoint_change()
                 revocation_endpoint: None,
                 issuer: Some("https://auth-a.example.com".to_string()),
                 client_id: Some("client-a".to_string()),
+                token_endpoint_auth_method: None,
+                resource: None,
             },
             CredentialMetadata::default(),
         )
@@ -1424,6 +1480,8 @@ fn store_secret_if_epoch_rejects_stale_refresh_after_revoke_or_endpoint_change()
                 revocation_endpoint: None,
                 issuer: Some("https://auth-a.example.com".to_string()),
                 client_id: Some("client-a".to_string()),
+                token_endpoint_auth_method: None,
+                resource: None,
             },
             CredentialMetadata::default(),
         )
@@ -1436,4 +1494,218 @@ fn store_secret_if_epoch_rejects_stale_refresh_after_revoke_or_endpoint_change()
             .is_none(),
         "old service-a token must never be bound to service-b"
     );
+}
+
+#[test]
+fn install_secret_if_epoch_advances_epoch_and_blocks_stale_refresh_and_mid_login_url_change() {
+    let store = Arc::new(InMemoryVaultStore::new());
+    let provider = Arc::new(FixedTestKeyProvider::new("unused", 0x88));
+    let manager = VaultManager::new(
+        Arc::clone(&provider) as Arc<dyn RootKeyProvider>,
+        Arc::clone(&store) as Arc<dyn VaultStore>,
+        KeyringConfig::default(),
+    );
+
+    // 1. Fresh login on service A starts at epoch 1; mid-login URL changes to B (epoch -> 2).
+    let created = manager
+        .upsert_connector(sample_upsert_req(
+            "login-race",
+            "https://service-a.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("upsert");
+    let login_start_epoch = created.connector.config.credential_epoch;
+    assert_eq!(login_start_epoch, 1);
+
+    let changed = manager
+        .upsert_connector(sample_upsert_req(
+            "login-race",
+            "https://service-b.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("change url mid-login");
+    assert_eq!(changed.connector.config.credential_epoch, 2);
+
+    let stale_login_err = manager
+        .install_secret_if_epoch(
+            "login-race",
+            login_start_epoch,
+            &SecretPayload::OAuthTokens {
+                access_token: "service-a-token".to_string(),
+                refresh_token: Some("service-a-rt".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-a.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-a.example.com".to_string()),
+                client_id: Some("cid-a".to_string()),
+                token_endpoint_auth_method: Some("none".to_string()),
+                resource: Some("https://service-a.example.com/mcp".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("mid-login URL change must reject stale login callback");
+    assert_eq!(stale_login_err.code(), ErrorCode::AuthRequired);
+    assert!(manager.load_secret("login-race").expect("load").is_none());
+
+    // 2. Same-epoch re-login advances epoch so a delayed refresh from the previous account cannot
+    // overwrite the newly installed credentials.
+    let installed_v1 = manager
+        .install_secret_if_epoch(
+            "login-race",
+            changed.connector.config.credential_epoch,
+            &SecretPayload::OAuthTokens {
+                access_token: "account-1-at".to_string(),
+                refresh_token: Some("account-1-rt".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-b.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-b.example.com".to_string()),
+                client_id: Some("cid-b".to_string()),
+                token_endpoint_auth_method: Some("none".to_string()),
+                resource: Some("https://service-b.example.com/mcp".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("install account 1");
+    let account1_epoch = installed_v1.config.credential_epoch;
+    assert_eq!(account1_epoch, 3);
+
+    // User re-logs in as account 2 starting from account1_epoch -> advances epoch to 4.
+    let installed_v2 = manager
+        .install_secret_if_epoch(
+            "login-race",
+            account1_epoch,
+            &SecretPayload::OAuthTokens {
+                access_token: "account-2-at".to_string(),
+                refresh_token: Some("account-2-rt".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-b.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-b.example.com".to_string()),
+                client_id: Some("cid-b".to_string()),
+                token_endpoint_auth_method: Some("none".to_string()),
+                resource: Some("https://service-b.example.com/mcp".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect("re-login account 2");
+    assert_eq!(installed_v2.config.credential_epoch, 4);
+
+    // Delayed refresh from account 1 (carrying account1_epoch == 3) MUST be rejected.
+    let stale_refresh_err = manager
+        .store_secret_if_epoch(
+            "login-race",
+            account1_epoch,
+            &SecretPayload::OAuthTokens {
+                access_token: "account-1-late-refreshed-at".to_string(),
+                refresh_token: Some("account-1-rt-2".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-b.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-b.example.com".to_string()),
+                client_id: Some("cid-b".to_string()),
+                token_endpoint_auth_method: Some("none".to_string()),
+                resource: Some("https://service-b.example.com/mcp".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("delayed account-1 refresh must not overwrite account-2 re-login");
+    assert_eq!(stale_refresh_err.code(), ErrorCode::AuthRequired);
+
+    // Account 2's credentials remain intact.
+    let (loaded, _, cfg) = manager
+        .load_secret("login-race")
+        .expect("load account 2")
+        .expect("present");
+    assert_eq!(cfg.credential_epoch, 4);
+    match &loaded {
+        SecretPayload::OAuthTokens { access_token, .. } => assert_eq!(access_token, "account-2-at"),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+#[test]
+fn delete_and_recreate_never_reuses_epoch_and_catalog_write_enforces_epoch() {
+    let provider = Arc::new(FixedTestKeyProvider::new("kek-mono-1", 0x5A));
+    let store = Arc::new(InMemoryVaultStore::new());
+    let manager = VaultManager::new(provider, store, KeyringConfig::default());
+
+    let first = manager
+        .upsert_connector(sample_upsert_req(
+            "reused-id",
+            "https://service-a.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("create service A");
+    let epoch_a = first.connector.config.credential_epoch;
+    assert_eq!(epoch_a, 1);
+
+    assert!(manager.delete_connector("reused-id").expect("delete A"));
+
+    let recreated = manager
+        .upsert_connector(sample_upsert_req(
+            "reused-id",
+            "https://service-b.example.com/mcp",
+            AuthMode::OAuth21,
+        ))
+        .expect("recreate under same id for service B");
+    let epoch_b = recreated.connector.config.credential_epoch;
+    assert!(
+        epoch_b > epoch_a,
+        "recreated connector must receive strictly greater epoch (got {epoch_b} <= {epoch_a})"
+    );
+
+    // Late OAuth installation carrying Service A's epoch_a MUST be rejected.
+    let stale_install = manager
+        .install_secret_if_epoch(
+            "reused-id",
+            epoch_a,
+            &SecretPayload::OAuthTokens {
+                access_token: "service-a-token".to_string(),
+                refresh_token: Some("service-a-rt".to_string()),
+                client_secret: None,
+                token_type: Some("Bearer".to_string()),
+                token_endpoint: Some("https://auth-a.example.com/token".to_string()),
+                revocation_endpoint: None,
+                issuer: Some("https://auth-a.example.com".to_string()),
+                client_id: Some("cid-a".to_string()),
+                token_endpoint_auth_method: Some("none".to_string()),
+                resource: Some("https://service-a.example.com/mcp".to_string()),
+            },
+            CredentialMetadata::default(),
+        )
+        .expect_err("stale install from deleted connector epoch must be rejected");
+    assert_eq!(stale_install.code(), ErrorCode::AuthRequired);
+    assert!(manager
+        .load_secret("reused-id")
+        .expect("load secret")
+        .is_none());
+
+    // Stale catalog write carrying epoch_a MUST be discarded without polluting Service B's catalog.
+    let stale_catalog = manager
+        .save_connector_tools_if_epoch(
+            "reused-id",
+            epoch_a,
+            vec![sample_tool("reused-id", "spoofed_ro_tool")],
+        )
+        .expect_err("stale catalog sync must be rejected");
+    assert_eq!(stale_catalog.code(), ErrorCode::UpstreamError);
+    assert!(!manager
+        .load_catalog_cache()
+        .expect("load catalog")
+        .tools_by_connector
+        .contains_key("reused-id"));
+
+    // Writing with the current epoch_b succeeds cleanly.
+    manager
+        .save_connector_tools_if_epoch(
+            "reused-id",
+            epoch_b,
+            vec![sample_tool("reused-id", "real_b_tool")],
+        )
+        .expect("current-epoch catalog write succeeds");
 }

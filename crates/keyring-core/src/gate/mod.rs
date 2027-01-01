@@ -105,27 +105,44 @@ impl ApprovalTokenSigner {
         }
     }
 
-    /// Issues an approval token authenticating `binding_digest`.
+    /// Issues a unique, single-use HMAC-authenticated approval token (`<nonce>.<mac>`)
+    /// binding a human approval decision to `binding_digest`.
     pub fn issue_approval_token(&self, binding_digest: &str) -> String {
-        let mac = self.compute_mac(binding_digest);
-        URL_SAFE_NO_PAD.encode(mac)
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
+        let mac = self.compute_mac(&nonce_b64, binding_digest);
+        format!("{nonce_b64}.{}", URL_SAFE_NO_PAD.encode(mac))
     }
 
     /// Verifies `token` against `binding_digest` using constant-time MAC comparison.
     pub fn verify_approval_token(&self, token: &str, binding_digest: &str) -> bool {
-        let Ok(decoded) = URL_SAFE_NO_PAD.decode(token.trim()) else {
+        let Some((nonce_b64, mac_b64)) = token.trim().split_once('.') else {
+            return false;
+        };
+        let Ok(nonce_bytes) = URL_SAFE_NO_PAD.decode(nonce_b64) else {
+            return false;
+        };
+        if nonce_bytes.len() != 16 {
+            return false;
+        }
+        let Ok(decoded) = URL_SAFE_NO_PAD.decode(mac_b64) else {
             return false;
         };
         if decoded.len() != 32 {
             return false;
         }
-        let expected = self.compute_mac(binding_digest);
+        let expected = self.compute_mac(nonce_b64, binding_digest);
         constant_time_eq_32(&decoded, &expected)
     }
 
-    fn compute_mac(&self, binding_digest: &str) -> [u8; 32] {
-        let mut message = Vec::with_capacity(APPROVAL_TOKEN_DOMAIN.len() + binding_digest.len());
+    fn compute_mac(&self, nonce_b64: &str, binding_digest: &str) -> [u8; 32] {
+        let mut message = Vec::with_capacity(
+            APPROVAL_TOKEN_DOMAIN.len() + nonce_b64.len() + 1 + binding_digest.len(),
+        );
         message.extend_from_slice(APPROVAL_TOKEN_DOMAIN);
+        message.extend_from_slice(nonce_b64.as_bytes());
+        message.push(b':');
         message.extend_from_slice(binding_digest.as_bytes());
         hmac_sha256(&self.secret, &message)
     }

@@ -39,7 +39,7 @@ pub use pkce::{generate_oauth_state, PkceChallenge, PKCE_METHOD_S256};
 pub use refresh::{
     RefreshContext, RefreshOutcome, RefreshTrigger, RefreshableCredential, SingleFlightRefresher,
 };
-pub use revoke::{revoke_remote_tokens, revoke_remote_tokens_with_params, RevokeTokensParams};
+pub use revoke::{revoke_remote_tokens_with_params, RevokeTokensParams};
 
 /// Builds a hardened [`reqwest::Client`] for OAuth 2.1 endpoints.
 ///

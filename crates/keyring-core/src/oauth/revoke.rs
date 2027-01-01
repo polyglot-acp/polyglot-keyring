@@ -52,36 +52,11 @@ impl std::fmt::Debug for RevokeTokensParams<'_> {
     }
 }
 
-/// Attempts RFC 7009 token revocation against the dynamically discovered `revocation_endpoint`.
+/// Attempts RFC 7009 token revocation with explicit [`RevokeTokensParams`], including
+/// RFC 6749 §2.3.1 `client_secret_basic` HTTP Basic authentication when configured.
 ///
 /// Revokes `refresh_token` first (preferred per RFC 7009 so associated access tokens are often
 /// invalidated together), followed by `access_token`. Returns `(remote_revoked, remote_note)`.
-pub async fn revoke_remote_tokens(
-    http: &reqwest::Client,
-    config: &KeyringConfig,
-    revocation_endpoint: Option<&str>,
-    client_id: Option<&str>,
-    client_secret: Option<&str>,
-    access_token: Option<&str>,
-    refresh_token: Option<&str>,
-) -> (bool, Option<String>) {
-    revoke_remote_tokens_with_params(
-        http,
-        config,
-        &RevokeTokensParams {
-            revocation_endpoint,
-            client_id,
-            client_secret,
-            token_endpoint_auth_method: None,
-            access_token,
-            refresh_token,
-        },
-    )
-    .await
-}
-
-/// Attempts RFC 7009 token revocation with explicit [`RevokeTokensParams`], including
-/// RFC 6749 §2.3.1 `client_secret_basic` HTTP Basic authentication when configured.
 pub async fn revoke_remote_tokens_with_params(
     http: &reqwest::Client,
     config: &KeyringConfig,
